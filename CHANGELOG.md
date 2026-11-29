@@ -3,6 +3,12 @@
 本项目所有显著变更记录于此。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。版本号单一来源为 `guanlan/__init__.py`。
 
+## [Unreleased]
+
+### 修复
+
+- **`init` 模板的问答指引不再让 Agent 整读 `index.md`**：`examples/AGENTAO.md` 问答第 2 步原写「读候选页 + `index.md` 综合」，与 skill 里「`index.md` 只是目录、不要整读」的规定冲突；库大时整读会超出单次读取上限而被截断。现改为读候选页作答，需要浏览时按分区或关键词搜索 `index.md` 只读命中范围。只影响今后 `guanlan init` 新建的知识库；已有知识库的 `AGENTAO.md` 不会被覆盖，可照此手工改一行。
+
 ## [0.1.42] - 2026-11-25
 
 ### 新增
