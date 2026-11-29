@@ -152,6 +152,11 @@ ingest 日志时间线。这些现在只以**文字 finding + 零-JS 静态 html
 前端只 vendored 渲染器那层（vega 家族 ~830 KB），**wheel 里不放编译器**、升级也走 pip 而非手抄 SHA256。
 ⇒ **触发条件：`flint-py` 上 PyPI 且覆盖到需要的后端时，重新评估路径 A vs C。**
 
+> **复核（2026-11-29，上游 `flint-chart@1.1.1`）**：触发条件**仍未满足**——README 仍写「source-only preview」，
+> PyPI `flint-chart` 返回 404，仍只有 `assemble_vegalite`。另：1.1 起 `dist/vegalite/index.js` **不再自包含**
+> （bare import `d3-geo`/`d3-time-format`/`d3-time`），§2.3「`dist/{vegalite,echarts}` 自包含、可直接 `import()`」对 Vega-Lite 已不成立。
+> 详见 [`flint-多后端-研判.md`](flint-多后端-研判.md)。
+
 ## 5. 辨析：flint **不是**「图可视化那个坑」的解
 
 [`next-milestone-and-graph-viz.md`](next-milestone-and-graph-viz.md) §3 记的那个被推迟两次的空位，
