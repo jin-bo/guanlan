@@ -146,11 +146,18 @@ _PAGE_FOOTNOTE_RE = re.compile(
 )
 
 
+# 页眉/页脚里的日期：「2021 年 11 月 30 日」「2023年5月」「2026-12-31」「2026.12.31」。年份限 19xx/20xx，挡掉编号里的四位数
+_DATE_RE = re.compile(
+    r"(?<!\d)(?:19|20)\d{2}\s*年\s*\d{1,2}\s*月"
+    r"|(?<!\d)(?:19|20)\d{2}[-./]\d{1,2}[-./]\d{1,2}(?!\d)"
+)
+
+
 @dataclass(frozen=True)
 class Op:
     """一条整理操作（进作业输出 / 任务日志，供事后核对）。"""
 
-    kind: str  # page_number | line_number | footnote | header | watermark | watermark_suspect | heading_kept | join | control
+    kind: str  # page_number | line_number | footnote | header | watermark | watermark_suspect | heading_kept | header_date_kept | join | control
     page: int | None
     text: str
     rule: str = ""
@@ -165,6 +172,7 @@ class Op:
             "watermark": "删水印",
             "watermark_suspect": "疑似水印（保留）",
             "heading_kept": "保留首个同名标题",
+            "header_date_kept": "保留首个带日期的页眉/页脚",
             "join": "跨页接句",
             "control": "清除控制字符",
             "toc": "按目录定标题层级",
@@ -486,6 +494,21 @@ def _detect_noise(
             op = delete.pop(i)
             notes.append(Op("heading_kept", op.page, op.text, op.rule))
 
+    # 带日期的页眉/页脚：首次出现的那一处保留。标准、规范把「××××年×月×日发布 / 实施」印在每页页边，
+    # 全删之后正文里就再也找不到发布、实施日期（封面上那行同样是页脚，也一并被删）。
+    # 「首次」按全文第一次出现算：那一处本来就没删（如封面上只出现一次），就不再另留一份。
+    first_line: dict[str, int] = {}
+    for i in sorted(delete):
+        op = delete[i]
+        if op.kind != "header" or not _DATE_RE.search(lines[i]):
+            continue
+        key = _key(lines[i])
+        if key not in first_line:
+            first_line[key] = next(j for j, s in enumerate(lines) if _key(s) == key)
+        if first_line[key] == i:
+            delete.pop(i)
+            notes.append(Op("header_date_kept", op.page, op.text, op.rule))
+
     # 3) 水印（§3.3.1）：独立短文本行候选（≥3 页且 ≥30%），再须全行命中明确模式才删。
     page_of: dict[int, int] = {}
     for p in content_pages:
@@ -571,7 +594,10 @@ def _join_vetoed(
     return bool(_HEADING_LIKE_RE.match(s) or _ORG_TAIL_RE.search(s) or DOC_TITLE_RE.match(s) or _DOCNO_LINE_RE.match(s))
 
 
-def _join_sentences(lines: list[str], *, standard: bool = False) -> tuple[list[str], list[Op]]:
+def _join_sentences(
+    lines: list[str], *, standard: bool = False, no_join_after: frozenset[str] = frozenset()
+) -> tuple[list[str], list[Op]]:
+    """`no_join_after`：这些行（按 `_key` 比对）后面不接句——保留下来的带日期页脚不是被切断的句子。"""
     ops: list[Op] = []
     kinds = _classify(lines)
     remove: set[int] = set()
@@ -591,7 +617,7 @@ def _join_sentences(lines: list[str], *, standard: bool = False) -> tuple[list[s
             continue
         prev = lines[j].rstrip()
         nxt = lines[k].lstrip()
-        if not prev or not nxt or prev[-1] in _SENTENCE_END:
+        if not prev or not nxt or prev[-1] in _SENTENCE_END or _key(prev) in no_join_after:
             continue
         if _join_vetoed(lines, kinds, j, prev, nxt, standard=standard):
             continue
@@ -759,7 +785,8 @@ def normalize(
     if toc.entries and not toc.applied:
         ops.append(Op("toc_skipped", None, f"目录 {toc.entries} 条，正文命中 {toc.matched} 条", "命中率不足，未按目录改层级"))
     if pages:
-        lines, join_ops = _join_sentences(lines, standard=std is not None)
+        dated = frozenset(_key(o.text) for o in ops if o.kind == "header_date_kept")
+        lines, join_ops = _join_sentences(lines, standard=std is not None, no_join_after=dated)
         ops.extend(join_ops)
     new_body = "\n".join(lines)
 
