@@ -136,3 +136,40 @@ def test_doctor_lists_conflicts_as_status_not_counted(kb):
     assert cats["conflicts_unrecognized"]["items"] == [
         {"page": "wiki/concepts/Transformer.md", "detail": "1 条写法不合约定格式"}]
     assert r["total"] == sum(c["count"] for c in r["categories"] if c["section"] in ("blocking", "suggest"))
+
+
+def test_heading_without_emoji_is_still_read(kb):
+    item = "- A（[[示例报告]]）↔ B（[[示例数据]]）— open · 数据冲突 · 说明"
+    write_page(kb, "wiki/concepts/无图标.md", body=f"正文\n\n## 资料冲突与待核\n\n{item}\n")
+    assert [e.page for e in bilateral_open(scan(kb))] == ["wiki/concepts/无图标.md"]
+
+
+def test_other_list_markers_and_nested_items_are_not_swallowed(kb):
+    """`+` / 有序列表项、嵌套子项各算一条：要么识别、要么进「无法识别」，不并进上一条也不丢。"""
+    lines = [
+        "1. 缺年份（[[示例报告]]）— open · 待核 · 说明",
+        "+ 缺口径（[[示例报告]]）— open · 待核 · 说明",
+        "- 引语未注出处（[[示例报告]]）— open · 待核 · 说明",
+        "  - 子项缺出处（[[示例数据]]）— open · 待核 · 说明",
+        "  - 子项只是补充说明",
+    ]
+    _page(kb, "wiki/concepts/Transformer.md", lines)
+    rep = scan(kb)
+    assert len(rep.entries) == 4
+    assert [u.text for u in rep.unrecognized] == ["- 子项只是补充说明"]
+
+
+def test_lazy_continuation_and_fence_inside_section(kb):
+    _page(kb, "wiki/concepts/Transformer.md", [
+        "- 层数 8（[[示例报告]]）↔ 层数 12（[[示例数据]]）",
+        "— open · 数据冲突 · 懒续行",
+        "",
+        "```",
+        "## 代码里的标题不结束本节",
+        "```",
+        "",
+        "- 缺年份（[[示例报告]]）— open · 待核 · 说明",
+    ])
+    rep = scan(kb)
+    assert len(bilateral_open(rep)) == 1
+    assert len(rep.entries) == 2 and rep.unrecognized == []

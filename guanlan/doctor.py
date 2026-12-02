@@ -82,7 +82,6 @@ def _flash_item(root: Path, page: str) -> dict:
     return {"page": page}
 
 
-
 def _conflict_items(root: Path) -> tuple[list[dict], list[dict]]:
     """双边 open 冲突逐条列出；写法不合约定格式的按页计数（漏读要看得见）。只读，信息类（§15.4）。"""
     rep = conflicts.scan(root)
@@ -93,6 +92,7 @@ def _conflict_items(root: Path) -> tuple[list[dict], list[dict]]:
     by_page = Counter(u.page for u in rep.unrecognized)
     unrec = [{"page": p, "detail": f"{n} 条写法不合约定格式"} for p, n in by_page.most_common()]
     return items, unrec
+
 
 def _category(key: str, section: str, items: list[dict], action: str | None = None) -> dict:
     return {"key": key, "section": section, "count": len(items), "items": items, "action": action}

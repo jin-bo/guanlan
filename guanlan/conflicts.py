@@ -7,7 +7,7 @@
     - <待核断言>（[[s]]）— <open|resolved> · 待核 · <备注>                     （单边）
 
 判定只看条目末段的 `— 状态 · 类型 · 备注`：状态须是 open / resolved，类型须是约定四种之一
-（双边可省，按约定归 `数据冲突`；单边不可省）。有 `↔` 记双边，否则单边。冲突节内其余列表项
+（双边可省，按约定归 `数据冲突`；单边不可省）。`↔` 紧跟出处括号（`）↔`）记双边，否则单边。冲突节内其余列表项
 一律计为「无法识别」并记页与行号——**不猜类型、不当作没有记录**（漏读须看得见）。
 
 能力上限：只读写法合格式的条目，不判断冲突真假，也不改状态；结案仍由 Agent 按 conventions 做。
@@ -30,10 +30,10 @@ from .paths import require_kb_root
 TYPES = ("时序变化", "数据冲突", "解释分歧", "待核")
 DEFAULT_BILATERAL_TYPE = "数据冲突"
 
-_HEADING = re.compile(r"^##\s+⚠️?\s*(资料冲突与待核|矛盾与存疑)\s*$")
+_HEADING = re.compile(r"^##\s+(?:⚠\ufe0f?\s*)?(资料冲突与待核|矛盾与存疑)\s*$")
 _SECTION_END = re.compile(r"^#{1,2}\s")
 _FENCE = re.compile(r"^\s{0,3}(```|~~~)")
-_ITEM = re.compile(r"^[-*]\s+")
+_ITEM = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])\s+")
 # 末段：`— 状态` [`· 类型`] [`· 备注`]。状态后若不是 ` · ` 或行尾，就不是约定格式。
 # 状态 / 类型外的反引号是同一格式的排版变体（旧条目常见），容忍；括号式 `（open · 类型）` 不认。
 _TAIL = re.compile(r"—\s*`?(open|resolved)`?(?:\s*·\s*(.*))?$", re.S)
@@ -80,7 +80,10 @@ def _iter_pages(wiki: Path):
 
 
 def _section_items(lines: list[str]):
-    """逐个冲突节产出 `(首行行号, 条目文本)`；条目 = 顶格列表项 + 其后缩进续行。"""
+    """逐个冲突节产出 `(首行行号, 条目文本)`；条目 = 列表项（`-`/`*`/`+`/有序，嵌套子项各算一条）+ 其后续行。
+
+    节内围栏代码块整段跳过（其中的 `#` 行不结束本节，也不算条目）；无缩进的懒续行照样并入当前条目。
+    """
     i, n = 0, len(lines)
     in_fence = False
     while i < n:
@@ -91,15 +94,23 @@ def _section_items(lines: list[str]):
             continue
         i += 1
         cur: tuple[int, str] | None = None
-        while i < n and not _SECTION_END.match(lines[i]):
+        sec_fence = False
+        while i < n and (sec_fence or not _SECTION_END.match(lines[i])):
             ln = lines[i]
-            if _ITEM.match(ln):
+            if _FENCE.match(ln):
+                if cur:
+                    yield cur
+                    cur = None
+                sec_fence = not sec_fence
+            elif sec_fence:
+                pass
+            elif _ITEM.match(ln):
                 if cur:
                     yield cur
                 cur = (i + 1, ln.strip())
-            elif cur and ln.strip() and ln[:1] in (" ", "\t"):
+            elif cur and ln.strip():
                 cur = (cur[0], f"{cur[1]} {ln.strip()}")
-            elif cur and not ln.strip():
+            elif cur:
                 yield cur
                 cur = None
             i += 1
@@ -211,6 +222,9 @@ def format_report(rep: ConflictReport, *, json_output: bool) -> str:
     if rep.unrecognized:
         out += ["", f"无法识别：{len(rep.unrecognized)} 条（写法不合 conventions 约定格式，未计入上面各数）。条目最多的页："]
         out += [f"  {p}  {n}" for p, n in s["unrecognized_top_pages"]]
+        n_pages = len({u.page for u in rep.unrecognized})
+        if n_pages > TOP_UNRECOGNIZED_PAGES:
+            out.append(f"  ……另有 {n_pages - TOP_UNRECOGNIZED_PAGES} 页未列出（--json 见全部）")
     return "\n".join(out)
 
 
