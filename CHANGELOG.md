@@ -7,6 +7,7 @@
 
 ### 修复
 
+- **`install-skill --force` 不再直接删掉手改过的 skill**：此前 `--force` 对 `~/.agentao/skills/` 下已装的 skill 直接整目录删除再重装，手改的 `SKILL.md` / `references/` 无从找回。现在已装版本与随包版本不一致时，先整目录移到 `~/.guanlan/skill-backups/<skill>/<时间戳>/` 再装，并打印备份位置；内容一致（忽略 `__pycache__` 等运行副产物）时直接替换，不留备份。备份放在 `~/.agentao/skills/` 之外，因为 Agentao 会把那里每个含 `SKILL.md` 的子目录都当 skill 加载。备份不自动清理。借鉴自 gbrain 撤销技能时保留被替换版本的做法（`docs/backlog/notes/gbrain-反向评审结论.md` §15）。
 - **`init` 模板的问答指引不再让 Agent 整读 `index.md`**：`examples/AGENTAO.md` 问答第 2 步原写「读候选页 + `index.md` 综合」，与 skill 里「`index.md` 只是目录、不要整读」的规定冲突；库大时整读会超出单次读取上限而被截断。现改为读候选页作答，需要浏览时按分区或关键词搜索 `index.md` 只读命中范围。只影响今后 `guanlan init` 新建的知识库；已有知识库的 `AGENTAO.md` 不会被覆盖，可照此手工改一行。
 
 ## [0.1.42] - 2026-11-25

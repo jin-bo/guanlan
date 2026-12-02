@@ -30,7 +30,7 @@ from .reindex import reindex_entrypoint
 from .remove import remove_entrypoint
 from .trash import add_trash_arguments, trash_entrypoint
 from .search import search_entrypoint
-from .skill import install_skill
+from .skill import install_skills
 from .zipkb import add_zip_arguments
 from .zipkb import run_from_args as _zip_run
 
@@ -322,8 +322,10 @@ def _cmd_im_identify(args: argparse.Namespace) -> int:
 
 
 def _cmd_install_skill(args: argparse.Namespace) -> int:
-    dest = install_skill(force=args.force)
+    dest, backups = install_skills(force=args.force)
     print(f"✓ guanlan-wiki skill 已就位：{dest}")
+    for b in backups:
+        print(f"  原有版本与随包版本不同，已备份到：{b}")
     print("  （ingest/query 在安装态下也会按需自动装入此处。)")
     return 0
 
@@ -965,7 +967,7 @@ def _add_install_skill_parser(sub, dir_parent) -> None:
         "install-skill", help="把随包 guanlan-wiki skill 装入 ~/.agentao/skills/（外部库用）"
     )
     p.add_argument(
-        "--force", action="store_true", help="已存在也覆盖重装（默认保留用户改动）"
+        "--force", action="store_true", help="已存在也覆盖重装（默认保留用户改动；与随包版本不同的旧版先备份到 ~/.guanlan/skill-backups/）"
     )
     p.set_defaults(func=_cmd_install_skill)
 

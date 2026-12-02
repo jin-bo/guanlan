@@ -60,6 +60,53 @@ def test_install_skill_force_reinstalls(fake_home):
     assert (dest / "SKILL.md").read_text(encoding="utf-8") != "USER EDIT"
 
 
+def test_force_backs_up_user_edits_outside_skills_dir(fake_home):
+    """--force 覆盖前把手改过的旧版整目录移到库外备份，Agentao 扫不到它。"""
+    dest = skill.install_skill()
+    (dest / "SKILL.md").write_text("USER EDIT", encoding="utf-8")
+    (dest / "references" / "mine.md").write_text("MY NOTES", encoding="utf-8")
+
+    again, backups = skill.install_skills(force=True)
+
+    assert again == dest
+    assert (dest / "SKILL.md").read_text(encoding="utf-8") != "USER EDIT"
+    assert not (dest / "references" / "mine.md").exists()
+    assert len(backups) == 1
+    b = backups[0]
+    assert b.parent == fake_home / ".guanlan" / "skill-backups" / skill.SKILL_NAME
+    assert (b / "SKILL.md").read_text(encoding="utf-8") == "USER EDIT"
+    assert (b / "references" / "mine.md").read_text(encoding="utf-8") == "MY NOTES"
+    skills_root = fake_home / ".agentao" / "skills"
+    assert sorted(p.name for p in skills_root.iterdir()) == sorted(skill.BUNDLED_SKILL_NAMES)
+
+
+def test_force_without_changes_leaves_no_backup(fake_home):
+    """与随包一致（含运行副产物 __pycache__）时不留备份，免得每次 --force 都堆一份。"""
+    dest = skill.install_skill()
+    cache = dest / "__pycache__"
+    cache.mkdir()
+    (cache / "x.pyc").write_bytes(b"\0")
+
+    _, backups = skill.install_skills(force=True)
+
+    assert backups == []
+    assert not (fake_home / ".guanlan" / "skill-backups").exists()
+
+
+def test_force_backup_names_do_not_collide(fake_home, monkeypatch):
+    """同一秒内连续两次 --force，两份备份都在。"""
+    monkeypatch.setattr(skill.time, "strftime", lambda fmt: "20261201-120000")
+    dest = skill.install_skill()
+    (dest / "SKILL.md").write_text("EDIT 1", encoding="utf-8")
+    _, first = skill.install_skills(force=True)
+    (dest / "SKILL.md").write_text("EDIT 2", encoding="utf-8")
+    _, second = skill.install_skills(force=True)
+
+    assert first[0] != second[0]
+    assert (first[0] / "SKILL.md").read_text(encoding="utf-8") == "EDIT 1"
+    assert (second[0] / "SKILL.md").read_text(encoding="utf-8") == "EDIT 2"
+
+
 def test_ensure_skips_when_repo_skill_present(fake_home, tmp_path):
     """working_directory 下已有完整 skills/guanlan-wiki（开发期）→ 不写全局。"""
     wd = tmp_path / "wd"
@@ -135,3 +182,52 @@ def test_partial_stub_not_discoverable_and_gets_repaired(fake_home, tmp_path):
     gstub.mkdir(parents=True)
     dest = skill.install_skill()
     assert (dest / "SKILL.md").is_file()
+
+
+def test_empty_stub_is_repaired_without_backup(fake_home):
+    """自动补装遇到空桩目录：直接装，不往 skill-backups 里堆空目录。"""
+    stub = fake_home / ".agentao" / "skills" / skill.SKILL_NAME
+    stub.mkdir(parents=True)
+
+    dest, backup = skill._install_one(skill.SKILL_NAME)
+
+    assert (dest / "SKILL.md").is_file()
+    assert backup is None
+    assert not (fake_home / ".guanlan" / "skill-backups").exists()
+
+
+def test_force_replaces_symlinked_install(fake_home, tmp_path):
+    """已装的是指向目录的符号链接（内容与随包一致 / 断链）：--force 换成实拷贝，不崩。"""
+    skills_root = fake_home / ".agentao" / "skills"
+    skills_root.mkdir(parents=True)
+    dest = skills_root / skill.SKILL_NAME
+    dest.symlink_to(skill.bundled_skill_dir(), target_is_directory=True)
+
+    _, backups = skill.install_skills(force=True)
+    assert not dest.is_symlink() and (dest / "SKILL.md").is_file()
+    assert backups == []
+    assert (skill.bundled_skill_dir() / "SKILL.md").is_file()  # 链接目标没被删
+
+    import shutil
+    shutil.rmtree(dest)
+    dest.symlink_to(tmp_path / "gone", target_is_directory=True)  # 断链
+    skill.install_skills(force=True)
+    assert not dest.is_symlink() and (dest / "SKILL.md").is_file()
+
+
+def test_reinstall_failure_names_the_backup(fake_home, monkeypatch):
+    """备份已挪走、重装却失败：报错里给出备份位置，用户找得回手改内容。"""
+    dest = skill.install_skill()
+    (dest / "SKILL.md").write_text("USER EDIT", encoding="utf-8")
+
+    def boom(*a, **k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(skill.shutil, "copytree", boom)
+    with pytest.raises(RuntimeError) as ei:
+        skill.install_skills(force=True)
+
+    root = fake_home / ".guanlan" / "skill-backups" / skill.SKILL_NAME
+    (backup,) = list(root.iterdir())
+    assert str(backup) in str(ei.value)
+    assert (backup / "SKILL.md").read_text(encoding="utf-8") == "USER EDIT"

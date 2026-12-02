@@ -26,6 +26,7 @@ Agentao 的 skill 发现路径（见 `agentao/skills/manager.py`）：
 from __future__ import annotations
 
 import shutil
+import time
 from pathlib import Path
 
 from agentao.paths import user_root
@@ -80,22 +81,81 @@ def is_discoverable(working_directory: Path) -> bool:
     return _skill_discoverable(working_directory, SKILL_NAME)
 
 
-def _install_one(name: str, *, force: bool = False) -> Path:
-    """把单个随包 skill 幂等装到全局 `~/.agentao/skills/<name>/`，返回目标路径。
+def skill_backup_root() -> Path:
+    """重装前被替换下来的旧版本存放处：`~/.guanlan/skill-backups/`。
+
+    放在 `~/.agentao/skills/` **之外**：Agentao 把该目录下每个含 `SKILL.md` 的直接子目录
+    都当 skill 加载（点号开头也不例外），备份放进去会和正版同名冲突。
+    """
+    return Path.home() / ".guanlan" / "skill-backups"
+
+
+# 比较「是否与随包版本一致」时忽略的运行副产物：辅助 skill 的脚本跑过会留 __pycache__，
+# 不忽略的话每次 --force 都会多出一份内容相同的备份。
+_COMPARE_IGNORED = frozenset({"__pycache__", ".DS_Store"})
+
+
+def _tree_files(root: Path) -> dict[str, Path]:
+    out: dict[str, Path] = {}
+    for p in root.rglob("*"):
+        rel = p.relative_to(root)
+        if any(part in _COMPARE_IGNORED for part in rel.parts) or not p.is_file():
+            continue
+        out[rel.as_posix()] = p
+    return out
+
+
+def _same_tree(a: Path, b: Path) -> bool:
+    """两棵目录的文件集合与逐字节内容是否一致（忽略 `_COMPARE_IGNORED`）。"""
+    fa, fb = _tree_files(a), _tree_files(b)
+    if fa.keys() != fb.keys():
+        return False
+    return all(fa[k].read_bytes() == fb[k].read_bytes() for k in fa)
+
+
+def _backup_dest(name: str) -> Path:
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    base = skill_backup_root() / name
+    target = base / stamp
+    n = 1
+    while target.exists():  # 同一秒内重复重装
+        target = base / f"{stamp}-{n}"
+        n += 1
+    return target
+
+
+def _install_one(name: str, *, force: bool = False) -> tuple[Path, Path | None]:
+    """把单个随包 skill 幂等装到全局 `~/.agentao/skills/<name>/`，返回 `(目标路径, 备份路径)`。
 
     已**完整**安装（含 `SKILL.md`）且非 `force` → 原样保留（不覆盖用户改动，与 Agentao
-    bootstrap 一致）。`force=True` 或目标是半成品桩（缺 `SKILL.md`）→ 删除后重装。
+    bootstrap 一致）。`force=True` 或目标是半成品桩（缺 `SKILL.md`）→ 重装。重装前目标若与
+    随包版本**不一致**（多半是用户手改过），先整目录移到 `skill_backup_root()/<name>/<时间戳>/`
+    再装，备份路径作第二个返回值；一致则直接替换、不留备份（备份为 `None`）。
     """
     src = bundled_skill_dir(name)
     dest = global_skill_dir(name)
     complete = (dest / "SKILL.md").is_file()
     if complete and not force:
-        return dest
-    if dest.exists():
-        shutil.rmtree(dest)
+        return dest, None
+    backup: Path | None = None
+    if dest.exists() or dest.is_symlink():
+        # 空桩（无任何文件）没有可保留的内容，不留备份，免得 ingest 自动补装时悄悄堆空目录。
+        if dest.is_dir() and _tree_files(dest) and not _same_tree(src, dest):
+            backup = _backup_dest(name)
+            backup.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(dest), str(backup))  # 符号链接也只移链接本身
+        elif dest.is_dir() and not dest.is_symlink():
+            shutil.rmtree(dest)
+        else:
+            dest.unlink()  # 普通文件、指向目录的符号链接、断链
     dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(src, dest)
-    return dest
+    try:
+        shutil.copytree(src, dest)
+    except Exception as e:
+        if backup is not None:
+            raise RuntimeError(f"重装 {name} 失败，原有版本已备份到：{backup}") from e
+        raise
+    return dest, backup
 
 
 def ensure_skill_available(working_directory: Path) -> Path | None:
@@ -118,13 +178,21 @@ def ensure_skill_available(working_directory: Path) -> Path | None:
         return None
 
 
-def install_skill(*, force: bool = False) -> Path:
-    """把全部随包 skill 安装到全局 `~/.agentao/skills/`，返回**引擎** skill 的目标路径。
+def install_skills(*, force: bool = False) -> tuple[Path, list[Path]]:
+    """把全部随包 skill 安装到全局 `~/.agentao/skills/`。
 
-    引擎与辅助 skill 都各自幂等（见 `_install_one`）。返回引擎路径以兼容
-    `guanlan install-skill` 的回显与既有调用方。
+    返回 `(引擎 skill 目标路径, 本次留下的备份目录列表)`；引擎与辅助 skill 各自幂等
+    （见 `_install_one`）。`guanlan install-skill` 用它回显备份位置。
     """
-    dest = _install_one(SKILL_NAME, force=force)
+    dest, backup = _install_one(SKILL_NAME, force=force)
+    backups = [backup] if backup else []
     for name in AUX_SKILL_NAMES:
-        _install_one(name, force=force)
-    return dest
+        _, b = _install_one(name, force=force)
+        if b:
+            backups.append(b)
+    return dest, backups
+
+
+def install_skill(*, force: bool = False) -> Path:
+    """同 `install_skills`，只返回**引擎** skill 的目标路径（兼容既有调用方）。"""
+    return install_skills(force=force)[0]
