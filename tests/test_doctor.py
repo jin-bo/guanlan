@@ -26,7 +26,8 @@ def test_clean_kb_has_no_blocking_and_counts_shown_items(kb) -> None:
     assert r["ok"] is True
     cats = _cats(r)
     assert list(cats) == [
-        "blocking", "missing_entity", "broken_link", "pending_raw", "drift", "index", "quality", "flash_pending", "topology",
+        "blocking", "missing_entity", "broken_link", "pending_raw", "drift", "index", "quality", "flash_pending",
+        "conflicts", "conflicts_unrecognized", "topology",
     ]
     for c in r["categories"]:
         assert c["count"] == len(c["items"])  # 计数 = 最终展示项数

@@ -183,6 +183,7 @@ guanlan -C my-wiki import --cancel           # 放弃等待确认或已暂停的
 ## 其余命令
 
 - **维护类** `health` / `lint` / `graph` / `reindex` / `heal` → [维护:体检与图谱](04-维护-体检-图谱.md)
+- **`conflicts`**:全库冲突清单(零 LLM,只读)。读各页 `## ⚠️ 资料冲突与待核` 节,列出全部双边 `open` 冲突,单边待核按类型计数;写法不合约定格式的条目单独计数并列出最多的页,不会被当作没有记录。`--json` 输出全部条目。Web 体检的「状态(不计入总数)」组也有这两类。结案仍由 Agent 按约定处理。
 - **多格式** `convert` → [多格式转换](07-多格式转换.md)(整本导入见上方 [`guanlan import`](#guanlan-import-src))
 - **宿主** `web` / `mcp` / `im`(连带 `im-login` / `im-identify`) → [Web 宿主](05-web-宿主.md) / [MCP 宿主](06-mcp-宿主.md) / [IM 宿主](08-im-宿主.md)
 - **`install-skill`**:把随包的三个 skill 装入 `~/.agentao/skills/`(外部真实库用;开发期免装,见 [安装](01-安装.md#从源码开发安装))。`--force` 覆盖重装;已装版本与随包版本不同(如手改过)时,先整目录移到 `~/.guanlan/skill-backups/<skill>/<时间戳>/` 再装,并打印备份位置。

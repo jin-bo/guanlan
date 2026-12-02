@@ -432,6 +432,23 @@ def _cmd_quotes(args: argparse.Namespace) -> int:
     )
 
 
+def _cmd_conflicts(args: argparse.Namespace) -> int:
+    from .conflicts import conflicts_entrypoint
+
+    return conflicts_entrypoint(args.dir, json_output=args.json)
+
+
+def _add_conflicts_parser(sub, dir_parent) -> None:
+    # conflicts：零 LLM 冲突清单——读各页「资料冲突与待核」节，只认约定格式；只读、建议非门禁。
+    p = sub.add_parser(
+        "conflicts",
+        parents=[dir_parent],
+        help="冲突清单：列双边未决冲突、单边待核计数、写法不合格式的条目（零 LLM，只读）",
+    )
+    p.add_argument("--json", action="store_true", help="输出 JSON（含全部双边 open 与无法识别条目）")
+    p.set_defaults(func=_cmd_conflicts)
+
+
 def _add_quotes_parser(sub, dir_parent) -> None:
     # quotes（P3.14）：零 LLM 引语核对——引号内文字是否逐字出自所引 raw 原文；只读、建议非门禁。
     p = sub.add_parser(
@@ -981,6 +998,7 @@ _SUBCOMMAND_BUILDERS = (
     _add_health_parser,
     _add_lint_parser,
     _add_quotes_parser,
+    _add_conflicts_parser,
     _add_graph_parser,
     _add_heal_parser,
     _add_audit_parser,

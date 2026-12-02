@@ -13,13 +13,18 @@ CLI 的 `check` / `health` / `lint` 不受影响（退出码契约不变）；�
 
 另有 `run_doctor_quotes`：体检的「引文核对」深查（P3.14 `run_quotes` 全库一遍，真实库约 12 秒），点击才跑，
 不进 `run_doctor`（见 P4.34 §6.1）。同样只分组、不新增规则。
+
+status 组另有两类来自 `conflicts.scan`（`guanlan conflicts` 同一扫描器，全库约 0.1 秒）：双边 `open` 冲突逐条，
+冲突节里写法不合约定格式的条目按页计数。都只作信息、不计入 `total`（设计见 gbrain 反向评审笔记 §15.4）。
 """
 
 from __future__ import annotations
 
 import time
+from collections import Counter
 from pathlib import Path
 
+from . import conflicts
 from .audit import audit_preview
 from .check import run_check
 from .deadsrc import plan_dead_sources
@@ -77,6 +82,18 @@ def _flash_item(root: Path, page: str) -> dict:
     return {"page": page}
 
 
+def _conflict_items(root: Path) -> tuple[list[dict], list[dict]]:
+    """双边 open 冲突逐条列出；写法不合约定格式的按页计数（漏读要看得见）。只读，信息类（§15.4）。"""
+    rep = conflicts.scan(root)
+    items = [
+        {"kind": e.type, "page": e.page, "line": e.line, "claim": e.claim, "claim_b": e.claim_b, "note": e.note}
+        for e in conflicts.bilateral_open(rep)
+    ]
+    by_page = Counter(u.page for u in rep.unrecognized)
+    unrec = [{"page": p, "detail": f"{n} 条写法不合约定格式"} for p, n in by_page.most_common()]
+    return items, unrec
+
+
 def _category(key: str, section: str, items: list[dict], action: str | None = None) -> dict:
     return {"key": key, "section": section, "count": len(items), "items": items, "action": action}
 
@@ -85,7 +102,7 @@ def run_doctor(root: Path) -> dict:
     """跑一次体检，返回 `{ok, pages_checked, total, elapsed_s, categories: [...]}`。
 
     `categories` 按展示顺序排列，每项 `{key, section, count, items, action}`：`section` ∈ blocking / suggest / status / structure；
-    status（待加深的快速收录页，P5.6 D8）与 structure 一样是信息、不计入 `total`。
+    status（待加深的快速收录页，P5.6 D8；双边未决冲突与写法不合格式的冲突条目，§15.4）与 structure 一样是信息、不计入 `total`。
     `action` 是修复入口（heal / ingest / audit / reindex / dropsrc / graph，或 None）。`count == len(items)`，即最终展示项数。
     必须修里能一键修的只有失效来源（§6.3 摘除 / §6.4 删页）：这些条目带 `fix: "dropsrc"`，有一条以上时该类 action 为 dropsrc。
     """
@@ -156,6 +173,7 @@ def run_doctor(root: Path) -> dict:
     blocking_items = [_blocking_item(v) for v in blocking]
     blocking_action = "dropsrc" if any(i.get("fix") for i in blocking_items) else None
 
+    conflict_items, unrecognized_items = _conflict_items(root)
     categories = [
         _category("blocking", "blocking", blocking_items, blocking_action),
         _category("missing_entity", "suggest", missing_items, "heal"),
@@ -165,6 +183,8 @@ def run_doctor(root: Path) -> dict:
         _category("index", "suggest", index_items, "reindex"),  # Web 修复入口见 P4.34 §6.2
         _category("quality", "suggest", quality_items),
         _category("flash_pending", "status", [_flash_item(root, p) for p in health.flash_pending]),
+        _category("conflicts", "status", conflict_items),
+        _category("conflicts_unrecognized", "status", unrecognized_items),
         _category("topology", "structure", topology_items, "graph"),
     ]
     total = sum(c["count"] for c in categories if c["section"] in ("blocking", "suggest"))
