@@ -185,6 +185,7 @@ Design detail: [`P4.30-一键入库.md`](../../P4.30-一键入库.md) (Chinese).
 ## Other commands
 
 - **Maintenance** `health` / `lint` / `graph` / `reindex` / `heal` → [Maintenance](04-maintenance.md)
+- **`conflicts`**: KB-wide conflict list (zero-LLM, read-only). Reads every page's `## ⚠️ 资料冲突与待核` section, lists all open two-sided conflicts and counts one-sided pending items by type; entries not in the agreed format are counted separately with the pages that have the most, never treated as "no records". `--json` prints every entry. The Web checkup shows the same two groups under "Status (not counted)". Closing entries is still the Agent's job.
 - **Multi-format** `convert` → [Convert](07-convert.md) (for whole-book import see [`guanlan import`](#guanlan-import-src) above)
 - **Hosts** `web` / `mcp` / `im` (plus `im-login` / `im-identify`) → [Web host](05-web-host.md) / [MCP host](06-mcp-host.md) / [IM host](08-im-host.md)
 - **`install-skill`**: install the three bundled skills into `~/.agentao/skills/` (for external real bases; not needed in dev mode, see [Installation](01-installation.md#develop-from-source)). `--force` reinstalls over an existing copy; if the installed copy differs from the bundled one (e.g. you edited it), it is first moved to `~/.guanlan/skill-backups/<skill>/<timestamp>/` and the backup path is printed.
