@@ -224,6 +224,46 @@ def test_heading_style_header_removed_but_real_heading_kept():
     assert any(o.kind == "heading_kept" for o in r.ops)
 
 
+def test_dated_header_first_occurrence_kept():
+    """CNAS 式：封面与每页页尾都印「××发布 / ××修订 / ××实施」。首处（封面）保留，其余照删；不带日期的页眉照删。"""
+    dates = ["2021 年 11 月 30 日发布", "2026 年 11 月 25 日第二次修订", "2026 年 11 月 25 日实施"]
+    foot = "\n\n".join(dates)
+    pages = {1: f"# 示例要求\n\n封面说明一。\n\n封面说明二。\n\n封面说明三。\n\n{foot}"}
+    for no in range(2, 9):
+        # 页首「第 N 页 共 7 页」每页不同、不当页眉删：不能被跨页接句接到封面保留的日期行后面
+        pages[no] = f"第 {no - 1} 页 共 7 页\n\nCNAS-X01:2021\n\n{_filler(no)}\n\n{foot}"
+    r = normalize(_book(pages, 8), title_hint="t")
+    for d in dates:
+        assert r.body.count(d) == 1, d
+        assert f"{d}\n" in r.body, d  # 整行保留，没被接上下一页的内容
+    assert r.body.index(dates[0]) < r.body.index("<!-- page 2 of 8 -->")  # 留的是封面那一处
+    assert "CNAS-X01:2021" not in r.body  # 漏报守卫：不带日期的页眉不受影响
+    kept = [o for o in r.ops if o.kind == "header_date_kept"]
+    assert kept and all(o.page == 1 for o in kept)
+    assert all(o.page != 1 for o in r.ops if o.kind == "header" and o.text in dates)
+
+
+def test_dated_header_not_duplicated_when_first_occurrence_survives():
+    """封面页尾只印一次（够不上页眉门槛、本来就保留），后面各页页首重复：不再从第 2 页另留一份。"""
+    dates = ["2021 年 11 月 30 日发布", "2026 年 11 月 25 日实施"]
+    pages = {1: "# 示例要求\n\n封面说明一。\n\n封面说明二。\n\n封面说明三。\n\n" + "\n\n".join(dates)}
+    for no in range(2, 9):
+        pages[no] = "\n\n".join(dates) + f"\n\n{_filler(no)}"
+    r = normalize(_book(pages, 8), title_hint="t")
+    for d in dates:
+        assert r.body.count(d) == 1, d
+    assert not any(o.kind == "header_date_kept" for o in r.ops)
+
+
+def test_dated_header_iso_and_year_month_forms():
+    """「2026-12-31 实施」与「2023年5月」两种写法都算日期；四位编号（GB/T 8170）不算。"""
+    pages = {no: f"2026-12-31 实施\n\n2023年5月 第3期\n\nGB/T 8170 示例\n\n{_filler(no)}" for no in range(1, 9)}
+    r = normalize(_book(pages, 8), title_hint="t")
+    assert r.body.count("2026-12-31 实施") == 1
+    assert r.body.count("2023年5月 第3期") == 1
+    assert "GB/T 8170 示例" not in r.body
+
+
 def test_repeated_legit_section_headings_kept():
     """「练习」「小结」这类合法重复标题不在页边稳定位置 → 保留，仍可参与拆分。"""
     pages = {}
