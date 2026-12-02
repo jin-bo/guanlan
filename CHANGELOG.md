@@ -5,6 +5,10 @@
 
 ## [Unreleased]
 
+### 变更
+
+- **冲突与待核条目的写法收紧**（`skills/guanlan-wiki/references/conventions.md` §冲突与待核标记）：新增两条规则。一是逐字照约定的两种格式写，状态不加反引号或括号，类型只用 `时序变化` / `数据冲突` / `解释分歧` / `待核` 四种，并给出反例；某实际库只有约两成条目符合格式、近两成读不出状态，自造类型近百种。二是写「未入库」前先在 `index.md` 里按题名或编号搜索；同一库里有条目把早已入库的资料写成未入库。已安装的 skill 需 `guanlan install-skill --force` 才会更新。
+
 ### 修复
 
 - **`install-skill --force` 不再直接删掉手改过的 skill**：此前 `--force` 对 `~/.agentao/skills/` 下已装的 skill 直接整目录删除再重装，手改的 `SKILL.md` / `references/` 无从找回。现在已装版本与随包版本不一致时，先整目录移到 `~/.guanlan/skill-backups/<skill>/<时间戳>/` 再装，并打印备份位置；内容一致（忽略 `__pycache__` 等运行副产物）时直接替换，不留备份。备份放在 `~/.agentao/skills/` 之外，因为 Agentao 会把那里每个含 `SKILL.md` 的子目录都当 skill 加载。备份不自动清理。借鉴自 gbrain 撤销技能时保留被替换版本的做法（`docs/backlog/notes/gbrain-反向评审结论.md` §15）。
