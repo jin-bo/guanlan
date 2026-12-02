@@ -494,6 +494,8 @@ body.hide-thinking .chat-think { display: none; }
 .report-bad { color: #8a1f1f; font-weight: 600; }
 .finding { padding: .35rem .5rem; border-left: 3px solid var(--lan-mist); margin: .3rem 0; font-size: .85rem; background: var(--lan-foam); }
 .finding .kind { color: var(--lan-deep); font-weight: 600; }
+.finding.conflict .conflict-side { margin-top: .25rem; line-height: 1.5; }
+.finding.conflict .conflict-label { display: inline-block; min-width: 2.2em; color: var(--lan-deep); font-weight: 600; }
 .raw-pick { display: flex; align-items: center; justify-content: space-between; padding: .3rem .4rem; border-bottom: 1px solid var(--lan-mist); font-size: .9rem; }
 .raw-pick button { background: var(--lan-ripple); color: #fff; border: 0; border-radius: 4px; padding: .2rem .7rem; cursor: pointer; }
 /* 文件名即预览入口：还原成可点正文（左对齐、无底色、悬停下划线），与右侧 ingest 按钮区分。 */

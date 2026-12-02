@@ -37,6 +37,8 @@ _ITEM = re.compile(r"^[-*]\s+")
 # 末段：`— 状态` [`· 类型`] [`· 备注`]。状态后若不是 ` · ` 或行尾，就不是约定格式。
 # 状态 / 类型外的反引号是同一格式的排版变体（旧条目常见），容忍；括号式 `（open · 类型）` 不认。
 _TAIL = re.compile(r"—\s*`?(open|resolved)`?(?:\s*·\s*(.*))?$", re.S)
+# 双边分隔：约定写法是 `<A>（[[a]]）↔ <B>`——↔ 紧跟在 A 的出处括号后。正文里的「文档↔程序」这类用词不算。
+_BILATERAL = re.compile(r"[）)]\s*↔\s*")
 _LINK = re.compile(r"\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]")
 _SKIP_PAGES = frozenset({"index.md", "log.md"})
 TOP_UNRECOGNIZED_PAGES = 10
@@ -50,6 +52,9 @@ class Entry:
     status: str  # "open" / "resolved"
     type: str
     text: str  # 原记录（多行续行以空格拼接）
+    claim: str = ""  # 单边：待核断言；双边：A 侧（含出处括号）
+    claim_b: str = ""  # 双边：B 侧；单边为空
+    note: str = ""  # 类型之后的备注
     links: list[str] = field(default_factory=list)
 
 
@@ -103,25 +108,31 @@ def _section_items(lines: list[str]):
         yield None  # 节界（供计数含节页数）
 
 
-def parse_entry(text: str) -> tuple[str, str, str] | None:
-    """合格式 → `(side, status, type)`；否则 None。
+def parse_entry(text: str) -> dict | None:
+    """合格式 → `{side, status, type, claim, claim_b, note}`；否则 None。
 
     状态后第一段是约定四种之一即为类型。双边条目第一段不是类型时视作「省略类型」（按约定归
-    `数据冲突`，该段算备注）；单边条目必须写类型（只认四种）。
+    `数据冲突`，整段算备注）；单边条目必须写类型（只认四种）。
     """
     m = _TAIL.search(text)
     if not m:
         return None
-    status, rest = m.group(1), m.group(2)
-    bilateral = "↔" in text[: m.start()]
-    first = re.split(r"\s*·\s*", rest, maxsplit=1)[0].strip().strip("`") if rest is not None else ""
+    status, rest = m.group(1), (m.group(2) or "")
+    body = _ITEM.sub("", text[: m.start()], count=1).strip()
+    sep = _BILATERAL.search(body)
+    parts = re.split(r"\s*·\s*", rest.strip(), maxsplit=1)
+    first = parts[0].strip("`")
+    after = parts[1].strip() if len(parts) > 1 else ""
     if first in TYPES:
-        typ = first
-    elif bilateral:
-        typ = DEFAULT_BILATERAL_TYPE
+        typ, note = first, after
+    elif sep:
+        typ, note = DEFAULT_BILATERAL_TYPE, rest.strip()
     else:
         return None
-    return ("bilateral" if bilateral else "single"), status, typ
+    if sep:
+        return {"side": "bilateral", "status": status, "type": typ,
+                "claim": body[: sep.start() + 1].strip(), "claim_b": body[sep.end():].strip(), "note": note}
+    return {"side": "single", "status": status, "type": typ, "claim": body, "claim_b": "", "note": note}
 
 
 def scan(root: Path) -> ConflictReport:
@@ -145,9 +156,8 @@ def scan(root: Path) -> ConflictReport:
             if parsed is None:
                 rep.unrecognized.append(Unrecognized(rel, line, text))
                 continue
-            side, status, typ = parsed
             links = [m.group(1).strip() for m in _LINK.finditer(text)]
-            rep.entries.append(Entry(rel, line, side, status, typ, text, links))
+            rep.entries.append(Entry(rel, line, text=text, links=links, **parsed))
         if seen_section:
             rep.pages_with_section += 1
     return rep
@@ -172,13 +182,6 @@ def summary(rep: ConflictReport) -> dict:
     }
 
 
-_SNIPPET = 160
-
-
-def _snip(text: str) -> str:
-    return text if len(text) <= _SNIPPET else text[: _SNIPPET - 1] + "…"
-
-
 def format_report(rep: ConflictReport, *, json_output: bool) -> str:
     bil = bilateral_open(rep)
     s = summary(rep)
@@ -195,7 +198,10 @@ def format_report(rep: ConflictReport, *, json_output: bool) -> str:
     out = [f"扫描 {s['pages_scanned']} 页，{s['pages_with_section']} 页有冲突与待核节。", ""]
     out.append(f"双边 open：{len(bil)} 条")
     for e in bil:
-        out.append(f"  {e.page}:{e.line}  [{e.type}] {_snip(e.text)}")
+        out += ["", f"[{e.type}] {e.page} 第 {e.line} 行", f"  A：{e.claim}", f"  B：{e.claim_b}"]
+        if e.note:
+            out.append(f"  备注：{e.note}")
+    out.append("")
     single_open = s["counts"].get("single", {}).get("open", {})
     if single_open:
         parts = " / ".join(f"{t} {single_open[t]}" for t in TYPES if t in single_open)

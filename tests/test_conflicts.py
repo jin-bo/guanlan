@@ -15,20 +15,41 @@ def _page(kb, rel, lines: list[str], *, extra: str = "") -> None:
     write_page(kb, rel, body="正文足够长，避免被判为桩页。\n\n" + H + "\n\n" + "\n".join(lines) + "\n" + extra)
 
 
+def _kind(text):
+    d = parse_entry(text)
+    return d and (d["side"], d["status"], d["type"])
+
+
 def test_parse_entry_accepts_only_the_two_agreed_forms():
-    assert parse_entry("- A 为 8 层（[[示例报告]]）↔ A 为 12 层（[[示例数据]]）— open · 数据冲突 · 待核") == (
+    assert _kind("- A 为 8 层（[[示例报告]]）↔ A 为 12 层（[[示例数据]]）— open · 数据冲突 · 待核") == (
         "bilateral", "open", "数据冲突")
     # 双边省略类型：按约定归数据冲突，后面那段算备注
-    assert parse_entry("- A（[[示例报告]]）↔ B（[[示例数据]]）— resolved · 已按新版核对") == (
+    assert _kind("- A（[[示例报告]]）↔ B（[[示例数据]]）— resolved · 已按新版核对") == (
         "bilateral", "resolved", "数据冲突")
-    assert parse_entry("- 引语未注出处（[[示例报告]]）— open · 待核 · 需核原文") == ("single", "open", "待核")
+    assert _kind("- 引语未注出处（[[示例报告]]）— open · 待核 · 需核原文") == ("single", "open", "待核")
     # 反引号是同一格式的排版变体
-    assert parse_entry("- 引语未注出处（[[示例报告]]）— `open` · `待核` · 需核原文") == ("single", "open", "待核")
+    assert _kind("- 引语未注出处（[[示例报告]]）— `open` · `待核` · 需核原文") == ("single", "open", "待核")
     # 不合约定：括号式状态、单边缺类型、自造类型、没有状态
     assert parse_entry("- **口径未界定**（`open` · 口径）— 说明") is None
     assert parse_entry("- 引语未注出处（[[示例报告]]）— open") is None
     assert parse_entry("- 引语未注出处（[[示例报告]]）— open · 口径 · 说明") is None
     assert parse_entry("- 只是一条说明，没有状态") is None
+
+
+def test_parse_entry_splits_fields_for_display():
+    d = parse_entry("- **A** 为 8 层（[[示例报告]] 3.1）↔ A 为 12 层（[[示例数据]]）— open · 数据冲突 · 待核 · 两处都要回原文")
+    assert (d["claim"], d["claim_b"], d["note"]) == (
+        "**A** 为 8 层（[[示例报告]] 3.1）", "A 为 12 层（[[示例数据]]）", "待核 · 两处都要回原文")
+    d = parse_entry("- A（[[示例报告]]）↔ B（[[示例数据]]）— open · 已按新版核对")
+    assert (d["type"], d["note"]) == ("数据冲突", "已按新版核对")
+    d = parse_entry("- 引语未注出处（[[示例报告]]）— open · 待核 · 需核原文")
+    assert (d["claim"], d["claim_b"], d["note"]) == ("引语未注出处（[[示例报告]]）", "", "需核原文")
+
+
+def test_arrow_in_prose_is_not_a_bilateral_separator():
+    """约定写法里 ↔ 紧跟 A 的出处括号；正文里的「文档↔程序」、同篇两处定位「8.1 ↔ 7.1.1」不算双边。"""
+    assert _kind("- 没有文档↔程序的比对步骤（[[示例报告]] 5.3）— open · 待核 · 条文未写") == ("single", "open", "待核")
+    assert _kind("- 两处浓度相差两个数量级（8.1 ↔ 7.1.1）— open · 数据冲突 · 说明") == ("single", "open", "数据冲突")
 
 
 def test_scan_lists_bilateral_open_and_counts_unrecognized(kb):
@@ -109,7 +130,9 @@ def test_doctor_lists_conflicts_as_status_not_counted(kb):
     r = run_doctor(kb)
     cats = {c["key"]: c for c in r["categories"]}
     assert cats["conflicts"]["section"] == "status"
-    assert cats["conflicts"]["items"][0]["page"] == "wiki/concepts/Transformer.md"
+    assert cats["conflicts"]["items"] == [{
+        "kind": "数据冲突", "page": "wiki/concepts/Transformer.md", "line": 13,
+        "claim": "层数 8（[[示例报告]]）", "claim_b": "层数 12（[[示例数据]]）", "note": "待核"}]
     assert cats["conflicts_unrecognized"]["items"] == [
         {"page": "wiki/concepts/Transformer.md", "detail": "1 条写法不合约定格式"}]
     assert r["total"] == sum(c["count"] for c in r["categories"] if c["section"] in ("blocking", "suggest"))

@@ -20,6 +20,8 @@ function doctorCatLabel(key) {
     case "index": return t("doctor.cat.index");
     case "quality": return t("doctor.cat.quality");
     case "flash_pending": return t("doctor.cat.flash_pending");
+    case "conflicts": return t("doctor.cat.conflicts");
+    case "conflicts_unrecognized": return t("doctor.cat.conflicts_unrecognized");
     case "topology": return t("doctor.cat.topology");
     default: return key;
   }
@@ -83,6 +85,14 @@ function doctorItemHtml(cat, it) {
       : "";
     const raw = it.raw ? ` ← ${doctorPageLink(it.raw)}` : "";
     return `<div class="finding">${doctorPageLink(it.page)}${raw}${deepen}</div>`;
+  }
+  if (cat.key === "conflicts") {
+    // 双边未决冲突：标题行（类型 · 页 · 行号），A / B 两侧与备注各占一行。
+    const side = (label, text) => text
+      ? `<div class="conflict-side"><span class="conflict-label">${escapeHtml(label)}</span>${escapeHtml(text)}</div>` : "";
+    return `<div class="finding conflict"><div><span class="kind">[${escapeHtml(it.kind || "")}]</span> ${doctorPageLink(it.page)}` +
+      ` <span class="muted">${escapeHtml(t("doctor.conflict.line", it.line))}</span></div>` +
+      side("A", it.claim) + side("B", it.claim_b) + side(t("doctor.conflict.note"), it.note) + `</div>`;
   }
   if (cat.key === "drift") {
     return `<div class="finding"><span class="kind">${escapeHtml(it.slug || "")}</span> ${doctorPageLink(it.source_page)}</div>`;

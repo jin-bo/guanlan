@@ -87,7 +87,7 @@ def _conflict_items(root: Path) -> tuple[list[dict], list[dict]]:
     """双边 open 冲突逐条列出；写法不合约定格式的按页计数（漏读要看得见）。只读，信息类（§15.4）。"""
     rep = conflicts.scan(root)
     items = [
-        {"kind": e.type, "page": e.page, "detail": f"第 {e.line} 行：{e.text}"}
+        {"kind": e.type, "page": e.page, "line": e.line, "claim": e.claim, "claim_b": e.claim_b, "note": e.note}
         for e in conflicts.bilateral_open(rep)
     ]
     by_page = Counter(u.page for u in rep.unrecognized)
