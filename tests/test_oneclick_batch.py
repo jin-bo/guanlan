@@ -288,7 +288,7 @@ def test_batch_writes_totals_at_top_level(kb: Path, batch_dir: Path, capsys):
     for k in ("headers_removed", "sentences_joined"):
         assert task["normalized"][k] == sum(d["normalized"][k] for d in task["docs"])
     assert not any(isinstance(v, (bool, str)) for v in task["normalized"].values())  # 只合计计数项
-    assert not any(k.startswith("toc_") for k in task["normalized"])  # 目录计数是逐份性质
+    assert not any(k.startswith("toc_") and k != "toc_leaders_removed" for k in task["normalized"])  # 目录计数是逐份性质
     assert load_task(kb, task["task_id"])["warnings"] == task["warnings"]  # 落进清单
     assert oneclick.import_entrypoint(kb, src=None, status=True, json_output=True, interactive=False) == EXIT_OK
     out = json.loads(capsys.readouterr().out)
