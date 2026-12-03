@@ -334,3 +334,111 @@ def test_long_raw_reported_on_stderr(kb: Path, capsys):
     build_ingest_prompt(kb, "big.md")
     err = capsys.readouterr().err
     assert "资料较长" in err and "1 行超过 2,000 字" in err
+
+
+# ---------------------------------------------------------------- 名录命中候选（flash 名录超预算时）
+
+
+def _hpage(kb: Path, rel: str, *, title: str | None = None, aliases: list[str] | None = None) -> None:
+    p = kb / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    lines = ["---"]
+    if title is not None:
+        lines.append(f"title: {json.dumps(title, ensure_ascii=False)}")
+    lines += ["type: concept", "tags: []", "sources: []"]
+    if aliases is not None:
+        lines.append(f"aliases: {json.dumps(aliases, ensure_ascii=False)}")
+    lines += ["last_updated: 2026-12-02", "---", "", "正文", ""]
+    p.write_text("\n".join(lines), encoding="utf-8")
+
+
+def _hits(kb: Path, text: str, **kw) -> dict[str, dict[str, int]]:
+    """页面名 → {命中名称: 次数}；同时断言每行都能按 HITS_FORMAT 解析回来。"""
+    res = catalog_mod.literal_hits(kb / "wiki", text, **kw)
+    out: dict[str, dict[str, int]] = {}
+    for line in res.lines:
+        stem, dir_rel, pairs = json.loads(line)
+        assert dir_rel.startswith("wiki/")
+        out[stem] = {n: c for n, c in pairs}
+    return out
+
+
+def test_literal_hits_counts_names_title_and_aliases(kb):
+    _hpage(kb, "wiki/concepts/内标法.md", aliases=["内标", "internal standard"])
+    _hpage(kb, "wiki/entities/某研究院.md", title="某研究院（全称）")
+    text = "采用内标法定量。内标溶液另配。internal standard 见附录。某研究院（全称）起草。"
+    assert _hits(kb, text) == {
+        "内标法": {"内标": 1, "内标法": 1, "internal standard": 1},
+        "某研究院": {"某研究院（全称）": 1},
+    }
+
+
+def test_literal_hits_skips_sources_and_config_pages(kb):
+    _hpage(kb, "wiki/sources/资料甲.md")
+    assert _hits(kb, "资料甲提到索引与综述") == {}
+
+
+def test_literal_hits_contained_in_longer_name_not_counted(kb):
+    _hpage(kb, "wiki/concepts/生物检材.md")
+    _hpage(kb, "wiki/concepts/检材.md")
+    # 「生物检材」里的「检材」不重复计；单独出现的「检材」照计。
+    assert _hits(kb, "生物检材与生物检材，另有检材一份。") == {"生物检材": {"生物检材": 2}, "检材": {"检材": 1}}
+
+
+def test_literal_hits_reports_short_name_when_longer_text_is_not_a_page(kb):
+    """漏报用例：包含关系只看**名称**之间——「生物检材」不是页名时，其中的「检材」必须报出。"""
+    _hpage(kb, "wiki/concepts/检材.md")
+    assert _hits(kb, "生物检材两份。") == {"检材": {"检材": 1}}
+
+
+def test_literal_hits_partial_overlap_counts_both(kb):
+    _hpage(kb, "wiki/concepts/液相色谱-质谱法.md", aliases=["LC-MS"])
+    _hpage(kb, "wiki/concepts/串联质谱.md", aliases=["MS/MS"])
+    assert _hits(kb, "采用 LC-MS/MS 检测。") == {
+        "液相色谱-质谱法": {"LC-MS": 1},
+        "串联质谱": {"MS/MS": 1},
+    }
+
+
+def test_literal_hits_non_cjk_names_need_length_and_word_boundary(kb):
+    _hpage(kb, "wiki/concepts/毛细管电泳.md", aliases=["CE"])  # 两字符：不参与匹配
+    _hpage(kb, "wiki/concepts/多反应监测.md", aliases=["MRM"])
+    _hpage(kb, "wiki/concepts/高效液相色谱法.md", aliases=["HPLC"])
+    text = "碰撞能量(CE)优化；检测方式 MRM；UHPLC 柱；HPLCX 不算；HPLC 级甲醇。"
+    assert _hits(kb, text) == {"多反应监测": {"MRM": 1}, "高效液相色谱法": {"HPLC": 1}}
+
+
+def test_literal_hits_single_cjk_char_names_ignored(kb):
+    _hpage(kb, "wiki/concepts/血.md")
+    assert _hits(kb, "血液样品") == {}
+
+
+def test_literal_hits_ignore_frontmatter_code_and_html_comments(kb):
+    _hpage(kb, "wiki/concepts/保留时间.md")
+    text = (
+        "---\ntitle: 保留时间说明\n---\n"
+        "<!-- 保留时间 -->\n"
+        "```\n保留时间\n```\n"
+        "正文里的保留时间。\n"
+    )
+    assert _hits(kb, text) == {"保留时间": {"保留时间": 1}}
+
+
+def test_literal_hits_order_and_budget_truncation(kb):
+    _hpage(kb, "wiki/concepts/甲概念.md")
+    _hpage(kb, "wiki/concepts/乙概念.md")
+    _hpage(kb, "wiki/concepts/丙概念.md")
+    text = "乙概念乙概念乙概念 甲概念甲概念 丙概念"
+    full = catalog_mod.literal_hits(kb / "wiki", text)
+    assert [json.loads(x)[0] for x in full.lines] == ["乙概念", "甲概念", "丙概念"]
+    assert full.pages == 3 and full.omitted == 0
+    one = catalog_mod.literal_hits(kb / "wiki", text, budget=len(full.lines[0]) + 1)
+    assert [json.loads(x)[0] for x in one.lines] == ["乙概念"]
+    assert one.pages == 3 and one.omitted == 2
+
+
+def test_literal_hits_unreadable_frontmatter_still_matches_by_file_name(kb):
+    p = kb / "wiki" / "concepts" / "定量限.md"
+    p.parent.mkdir(parents=True)
+    p.write_text("---\ntitle: [坏\n---\n正文\n", encoding="utf-8")
+    assert _hits(kb, "定量限为 0.1") == {"定量限": {"定量限": 1}}

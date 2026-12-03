@@ -29,7 +29,7 @@ from pathlib import Path
 
 import yaml
 
-from .catalog import CATALOG_FORMAT, build_catalog
+from .catalog import CATALOG_FORMAT, HITS_FORMAT, build_catalog, literal_hits
 from .errors import (
     EXIT_AGENT_ERROR,
     EXIT_CHECK_FAILED,
@@ -103,6 +103,45 @@ _LINK_WITH_CATALOG = (
     "名录里没有的照写前向引用 `[[名称]]`，断链不阻断。"
 )
 _LINK_WITHOUT_CATALOG = "本库名录过大未附，按资料原文措辞写前向引用即可，断链不阻断。"
+# 名录超预算、但原文命中了已有页的页面名或别名时用这一段（catalog.literal_hits）。按 ASD-STE100 的规则写成
+# 中文：一句一条指令、主动祈使、术语先定义且全文只用一个词。第（3）条后半与 _LINK_WITHOUT_CATALOG 同义；
+# 候选组与对照组的差别是「候选清单 + 第（1）（2）（4）条链接规则」这一整套，A/B 只判这一整套值不值得保留，
+# 不拆分两者各自的作用（见 docs/backlog/notes/ingest-实体概念抽取-质量与效率.md〈近期路线〉）。
+# 第（2）条要求避开「原样写 [[术语]]」：链接按页面名、别名与 fold 变体解析（pages.resolve_owner），字面与
+# 错误候选相同的术语原样加链接，会直接落到那张错误的页上，模型以为写的是前向引用也不改变解析结果。
+_LINK_WITH_HITS = (
+    "\n"
+    "   本库名录过大，wrapper 没有附名录。\n"
+    "   文末〈名录命中候选〉列出候选页。\n"
+    "   术语：\n"
+    "   - 候选页：本库已有的页。它的页面名或某个别名在本篇原文中逐字出现。\n"
+    "   - 术语：原文中实体、概念或方法的名称。\n"
+    "   - 前向引用：链接到一个不存在的页。前向引用是允许的。\n"
+    "   链接每个术语时，遵守以下规则：\n"
+    "   （1）术语与候选页指同一事物时，链接到该候选页。\n"
+    "   写 `[[页面名]]`。\n"
+    "   原文措辞与页面名不同时，写 `[[页面名|原文措辞]]`。\n"
+    "   （2）术语与候选页字面相同或相近、但指不同事物时，不要链接到该候选页。\n"
+    "   术语与候选页的页面名或别名字面相同时，原样写 `[[术语]]` 也会链接到该候选页。\n"
+    "   此时不要原样写 `[[术语]]`。\n"
+    "   原文给出了无歧义的全称时，写 `[[全称]]`。\n"
+    "   原文没有给出全称时，保留纯文本，不加链接。\n"
+    "   术语与候选页只是字面相近时，按原文措辞写前向引用，或不链接该术语。\n"
+    "   以下都是不同事物：\n"
+    "   - 字面相同但含义不同的词或缩写。\n"
+    "   - 上位概念与它的下位概念。\n"
+    "   - 两个相关但不相同的概念。\n"
+    "   - 两个不同的机构。\n"
+    "   - 一种物质与包含它的物质类别。\n"
+    "   缩写只出现在型号、商品名或规格中时，保留原文，不加链接。\n"
+    "   只有原文另有内容明确讨论该缩写所指的方法时，才链接到该方法的页。\n"
+    "   正文的所有位置都遵守这条规则，包括相关概念列表。\n"
+    "   （3）候选页由字面匹配得出。候选页可能有错，也可能不全。\n"
+    "   术语不在候选页中时，按原文措辞写前向引用。\n"
+    "   断链不会使本次运行失败。\n"
+    "   （4）不要为核对候选页去读 wiki 页。\n"
+    "   "
+)
 
 REPAIR_PROMPT = (
     "快速收录（flash）的候选页 `{staging}` 未通过 wrapper 校验（正式路径 `{target}` 报出的问题即对应候选页）：\n"
@@ -273,17 +312,49 @@ def _append_log(wiki: Path, today: str, title: str) -> bool:
 # ---------------------------------------------------------------- prompt
 
 
+def _literal_hits_block(kb: Path, rel: str) -> tuple[str, int, int] | None:
+    """〈名录命中候选〉一段及其页数、字数；原文读不出或零命中 → None（调用方退回不附名录的原样提示）。"""
+    try:
+        raw_text = read_text_verbatim(kb / "raw" / rel)
+    except (OSError, UnicodeDecodeError):
+        return None
+    hits = literal_hits(kb / "wiki", raw_text)
+    if not hits.pages:
+        return None
+    parts = [
+        f"〈名录命中候选〉共 {hits.pages} 页。按命中次数从多到少排列。",
+        f"每行格式：{HITS_FORMAT}",
+        *hits.lines,
+    ]
+    if hits.omitted:
+        parts.append(f"已截断：另有 {hits.omitted} 页命中，未列出。")
+    parts.append("〈名录命中候选完〉")
+    return "\n".join(parts), hits.pages, hits.chars
+
+
 def build_flash_prompt(kb: Path, rel: str, slug: str, staging_rel: str, today: str) -> str:
     from .ingest import _raw_structure_block  # 与 ingest 同一份〈资料结构〉
 
     tail = [_raw_structure_block(kb, rel)]
     catalog = build_catalog(kb / "wiki")
     if catalog.chars > FLASH_CATALOG_BUDGET_CHARS:
-        print(
-            f"ℹ 页面名录 {catalog.chars:,} 字超出 flash 预算 {FLASH_CATALOG_BUDGET_CHARS:,} 字，本次不附名录。",
-            file=sys.stderr,
-        )
-        link_rule = _LINK_WITHOUT_CATALOG
+        hits_block = _literal_hits_block(kb, rel)
+        if hits_block is None:
+            print(
+                f"ℹ 页面名录 {catalog.chars:,} 字超出 flash 预算 {FLASH_CATALOG_BUDGET_CHARS:,} 字，本次不附名录"
+                "（原文未命中任何已有页的页面名或别名）。",
+                file=sys.stderr,
+            )
+            link_rule = _LINK_WITHOUT_CATALOG
+        else:
+            block, pages, chars = hits_block
+            print(
+                f"ℹ 页面名录 {catalog.chars:,} 字超出 flash 预算 {FLASH_CATALOG_BUDGET_CHARS:,} 字，本次不附名录，"
+                f"改附名录命中候选 {pages} 页（{chars:,} 字）。",
+                file=sys.stderr,
+            )
+            link_rule = _LINK_WITH_HITS
+            tail.append(block)
     else:
         link_rule = _LINK_WITH_CATALOG.format(fmt=CATALOG_FORMAT)
         body = catalog.text or "（本库尚无页面）"
