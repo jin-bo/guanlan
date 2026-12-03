@@ -4,6 +4,8 @@ from pathlib import Path
 
 from conftest import make_runner, write_page
 
+from guanlan import catalog as catalog_mod
+from guanlan import flash as flash_mod
 from guanlan.errors import EXIT_CHECK_FAILED, EXIT_OK, EXIT_RAW_MUTATED, EXIT_USAGE
 from guanlan.flash import SUMMARY_KEY, run_flash_ingest
 from guanlan.ingest import run_ingest
@@ -216,3 +218,63 @@ def test_flash_summary_brackets_neutralized_in_index(kb):
     index = (kb / "wiki" / "index.md").read_text(encoding="utf-8")
     assert "— 见［原文］(raw/doc.md)" in index
     assert "[原文](raw/doc.md)" not in index
+
+
+# ---------------------------------------------------------------- 名录超预算：附名录命中候选
+
+
+def _concept(kb: Path, stem: str, aliases: str = "[]") -> None:
+    p = kb / "wiki" / "concepts" / f"{stem}.md"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(
+        f"---\ntitle: '{stem}'\ntype: concept\ntags: []\nsources: []\naliases: {aliases}\n"
+        "last_updated: 2026-12-02\n---\n\n正文\n",
+        encoding="utf-8",
+    )
+
+
+def _prompt(kb: Path, raw_text: str) -> str:
+    (kb / "raw" / "doc.md").write_text(raw_text, encoding="utf-8")
+    return flash_mod.build_flash_prompt(kb, "doc.md", "doc", "workspace/flash/doc.md", "2026-12-02")
+
+
+def test_flash_prompt_over_budget_attaches_literal_hits(kb, monkeypatch, capsys):
+    _concept(kb, "内标法", "['内标']")
+    _concept(kb, "无关概念")
+    monkeypatch.setattr(flash_mod, "FLASH_CATALOG_BUDGET_CHARS", 0)
+    prompt = _prompt(kb, "# 方法\n\n采用内标法，内标另配。\n")
+    assert flash_mod._LINK_WITH_HITS in prompt
+    assert flash_mod._LINK_WITHOUT_CATALOG not in prompt
+    assert "〈页面名录〉" not in prompt
+    block = prompt[prompt.index("〈名录命中候选〉共") :]
+    assert block.endswith("〈名录命中候选完〉")
+    assert '["内标法","wiki/concepts",[["内标",1],["内标法",1]]]' in block
+    assert "无关概念" not in block
+    assert "已截断" not in block
+    assert "改附名录命中候选 1 页" in capsys.readouterr().err
+
+
+def test_flash_prompt_over_budget_zero_hits_keeps_plain_rule(kb, monkeypatch):
+    _concept(kb, "无关概念")
+    monkeypatch.setattr(flash_mod, "FLASH_CATALOG_BUDGET_CHARS", 0)
+    prompt = _prompt(kb, "# 方法\n\n正文没有任何页名。\n")
+    assert flash_mod._LINK_WITHOUT_CATALOG in prompt
+    assert "〈名录命中候选〉" not in prompt
+
+
+def test_flash_prompt_over_budget_truncation_is_stated(kb, monkeypatch):
+    _concept(kb, "甲概念")
+    _concept(kb, "乙概念")
+    monkeypatch.setattr(flash_mod, "FLASH_CATALOG_BUDGET_CHARS", 0)
+    monkeypatch.setattr(flash_mod, "literal_hits", lambda wiki, text: catalog_mod.literal_hits(wiki, text, budget=40))
+    prompt = _prompt(kb, "甲概念甲概念 乙概念\n")
+    assert "已截断：另有 1 页命中，未列出。" in prompt
+    assert "〈名录命中候选〉共 2 页" in prompt
+
+
+def test_flash_prompt_within_budget_unchanged(kb):
+    _concept(kb, "内标法", "['内标']")
+    prompt = _prompt(kb, "采用内标法。\n")
+    assert "〈页面名录〉" in prompt
+    assert "〈名录命中候选〉" not in prompt
+    assert flash_mod._LINK_WITH_HITS not in prompt

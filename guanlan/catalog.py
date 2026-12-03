@@ -34,15 +34,19 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from .pages import _mask_fenced_blocks, _split_md_lines, iter_pages, load_page, page_title
+from .pages import _mask_fenced_blocks, _split_md_lines, iter_pages, load_page, page_title, split_frontmatter
 
 __all__ = [
     "CATALOG_BUDGET_CHARS",
     "CATALOG_FORMAT",
+    "HITS_BUDGET_CHARS",
+    "HITS_FORMAT",
+    "LiteralHits",
     "PageCatalog",
     "LONG_RAW_CHARS",
     "RawOutline",
     "build_catalog",
+    "literal_hits",
     "overview_outline",
     "raw_outline",
 ]
@@ -129,6 +133,123 @@ def build_catalog(wiki: Path) -> PageCatalog:
         omitted_sources=omitted,
         budget=CATALOG_BUDGET_CHARS,
     )
+
+
+# ---------------------------------------------------------------- 名录命中候选（flash 名录超预算时）
+#
+# 动机：docs/backlog/notes/ingest-实体概念抽取-质量与效率.md〈近期路线〉第二步。名录超出 flash 预算时整份
+# 不附，模型只能按原文措辞写前向引用；这里改附「页面名或别名在本篇原文中逐字出现」的已有页，只列命中项，
+# 体积远小于名录。**只是字面候选，不做语义判断**：是不是同一事物由 Agent 判断（提示词明说可能误命中、
+# 也可能不全）。不承担查重，不落盘，不改名录本身的预算判定。
+
+# 候选块字符预算：超出时从排序末尾截断，由调用方明说「已截断」（不静默丢）。
+HITS_BUDGET_CHARS = 8_000
+
+# 拼进 prompt 的格式说明——与 `literal_hits` 产出的每行逐条对应，改格式必须同改这里。
+HITS_FORMAT = "[页面名, 目录, [[原文中命中的名称, 次数], …]]"
+
+# 名称最短长度：含 CJK 的按字计（两字的核心术语常见，如「检材」「样本」）；不含 CJK 的另要求词边界，
+# 至少 3 个字符——两字符缩写（CE、In、RM）在英文正文与参考文献里撞词太多。
+_HITS_MIN_CJK = 2
+_HITS_MIN_OTHER = 3
+_CJK_RE = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]")
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
+
+
+@dataclass(frozen=True)
+class LiteralHits:
+    lines: tuple[str, ...]  # 预算内列出的候选行（JSON 数组，见 HITS_FORMAT），按命中次数降序
+    pages: int  # 命中的页总数（含因预算未列出的）
+
+    @property
+    def omitted(self) -> int:
+        return self.pages - len(self.lines)
+
+    @property
+    def chars(self) -> int:
+        return sum(len(x) + 1 for x in self.lines)
+
+
+def _hit_names(wiki: Path) -> dict[str, list[tuple[str, str]]]:
+    """名称 → [(页面名, 目录)]。名称取文件名、title、aliases（与名录同一枚举，不含 sources 与 config 页）。"""
+    root = wiki.parent
+    names: dict[str, list[tuple[str, str]]] = {}
+    for path in iter_pages(wiki):
+        if path.relative_to(wiki).parts[0] == _SOURCES_DIR:
+            continue
+        entry = _entry(path)
+        candidates = [entry[0]]
+        if len(entry) > 1 and isinstance(entry[1], str):
+            candidates.append(entry[1])
+        if len(entry) > 2 and isinstance(entry[2], list):
+            candidates.extend(entry[2])
+        page = (entry[0], path.parent.relative_to(root).as_posix())
+        for name in candidates:
+            name = name.strip()
+            minimum = _HITS_MIN_CJK if _CJK_RE.search(name) else _HITS_MIN_OTHER
+            if len(name) < minimum:
+                continue
+            owners = names.setdefault(name, [])
+            if page not in owners:
+                owners.append(page)
+    return names
+
+
+def _scan_text(raw_text: str) -> str:
+    """命中扫描用的原文：去 frontmatter，抹掉闭合围栏代码块与 HTML 注释（页码标记 `<!-- page … -->` 等）。"""
+    _block, body = split_frontmatter(raw_text)
+    body = "".join(_mask_fenced_blocks(_split_md_lines(body)))
+    return _HTML_COMMENT_RE.sub(" ", body)
+
+
+def _name_spans(text: str, name: str) -> list[tuple[int, int]]:
+    if name not in text:  # C 级子串预筛，绝大多数名称在这里就排除
+        return []
+    if _CJK_RE.search(name):
+        pattern = re.escape(name)
+    else:
+        pattern = r"(?<![A-Za-z0-9])" + re.escape(name) + r"(?![A-Za-z0-9])"
+    return [m.span() for m in re.finditer(pattern, text)]
+
+
+def literal_hits(wiki: Path, raw_text: str, *, budget: int = HITS_BUDGET_CHARS) -> LiteralHits:
+    """本篇原文里逐字出现了哪些已有页的页面名或别名（零 LLM，只读）。
+
+    - 每个名称独立计次；某次出现若**完整落在另一个更长名称的某次出现之内**，不计（「生物检材」是页名时，
+      其中的「检材」不重复计）。仅部分重叠的两个名称各自照计（「LC-MS/MS」里的「LC-MS」与「MS/MS」）。
+    - 按页聚合，页序：命中总次数降序、同次数按页面名；页内名称按次数降序、同次数按名称。
+    - 超出 `budget` 时从末尾截断；`pages` 仍是命中总页数，调用方据 `omitted` 明说。
+    """
+    names = _hit_names(Path(wiki))
+    text = _scan_text(raw_text)
+    spans: list[tuple[int, int, str]] = []
+    for name in names:
+        spans.extend((a, b, name) for a, b in _name_spans(text, name))
+    # 被更长名称完整包含的出现不计：按起点升序、终点降序扫描，此前出现过的最大终点 ≥ 当前终点即被包含。
+    # 同一区间只可能对应同一名称（名称按字符串去重），故不存在等长互含。
+    spans.sort(key=lambda s: (s[0], -s[1]))
+    counts: dict[str, int] = {}
+    max_end = -1
+    for a, b, name in spans:
+        if max_end >= b:
+            continue
+        counts[name] = counts.get(name, 0) + 1
+        max_end = max(max_end, b)
+    per_page: dict[tuple[str, str], list[tuple[str, int]]] = {}
+    for name, count in counts.items():
+        for page in names[name]:
+            per_page.setdefault(page, []).append((name, count))
+    ordered = sorted(per_page.items(), key=lambda kv: (-sum(c for _, c in kv[1]), kv[0][0]))
+    lines: list[str] = []
+    used = 0
+    for (stem, dir_rel), hits in ordered:
+        hits.sort(key=lambda nc: (-nc[1], nc[0]))
+        line = _dumps([stem, dir_rel, [[n, c] for n, c in hits]])
+        if used + len(line) + 1 > budget:
+            break
+        lines.append(line)
+        used += len(line) + 1
+    return LiteralHits(lines=tuple(lines), pages=len(ordered))
 
 
 # ATX 标题（CommonMark）：至多 3 个前导空格 + 1–6 个 `#` + 空白或行尾。前导空格须认——渲染器把
