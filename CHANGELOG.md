@@ -12,6 +12,7 @@
 
 ### 变更
 
+- **agentao 下限升到 0.5.24**（`agentao[cli]>=0.5.24,<0.6`）：响应以 `finish_reason: "error"` 结束（OpenRouter 等提供方中途出错）时，整轮按 `llm_error` 失败，不再把残片当作最终答复，也不再执行残片里的工具调用；Cloudflare 520/524 会自动重试；`decoded body exceeds` 与 LiteLLM 的上下文超限会先压缩历史再重试一次；记忆键与召回保留中日韩字符。观澜的调用方式不变。
 - **ingest 增补正文写进所属的节，不追加到页尾**（`skills/guanlan-wiki/SKILL.md` ingest 步骤「更新既有页是合并」，`references/conventions.md` §冲突与待核标记）：某实际库里，冲突节排在正文各节之后，后续 ingest 把新事实追加到页尾，事实就落进了 `## ⚠️ 资料冲突与待核`。抽查的两页冲突节里只有约两成是真正的冲突条目，全库约 1000 条没写状态的「冲突条目」大多是放错位置的事实。现在规定新事实插进 `## 关键事实`（或 SCHEMA 定的对应节）末尾，冲突节只放冲突与待核条目、位于 `## 相关` 之前。只管今后的写入，已放错的条目不会自动移回。已安装的 skill 需 `guanlan install-skill --force`。
 - **冲突与待核条目的写法收紧**（`skills/guanlan-wiki/references/conventions.md` §冲突与待核标记）：新增两条规则。一是逐字照约定的两种格式写，状态不加反引号或括号，类型只用 `时序变化` / `数据冲突` / `解释分歧` / `待核` 四种，并给出反例；某实际库只有约两成条目符合格式、近两成读不出状态，自造类型近百种。二是写「未入库」前先在 `index.md` 里按题名或编号搜索；同一库里有条目把早已入库的资料写成未入库。已安装的 skill 需 `guanlan install-skill --force` 才会更新。
 

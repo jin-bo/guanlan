@@ -107,7 +107,11 @@ dependencies = [
     # 后台任务取消、`agentao run` 收到 SIGINT/SIGTERM 不再要等请求超时；`agentao run` 整个运行期都装信号处理，
     # 收尾阶段被打断也有结果文档。同版 shell 的 deny/ask 规则改为忽略大小写、识别引号与路径变体，自定义 allow
     # 不再放行串联命令；SIGTERM 退出码改为 143——观澜不写 shell 规则，`runtime` 只认退出码 0 + 结果文档，均不受影响。
-    "agentao[cli]>=0.5.23,<0.6",
+    # >=0.5.24：响应以 `finish_reason: "error"` 结束（OpenRouter 等提供方中途出错）时整轮按 llm_error 失败，
+    # 不再把残片当最终答复、也不再执行残片里的工具调用——观澜经 `agent.last_turn` 把它当未完成轮处理；同版
+    # Cloudflare 520/524 自动重试，`decoded body exceeds` 与 LiteLLM 上下文超限会先压缩历史再重试一次；记忆键与
+    # 召回保留中日韩字符（中文记忆提案不再互相覆盖）。观澜不改调用方式。
+    "agentao[cli]>=0.5.24,<0.6",
     "pyyaml>=6",        # P2 check：解析页面 frontmatter（见 docs/P2-最小闭环.md 决策2）
     # P4.31 网址导入：`guanlan/fetch.py` 用 httpx 下载（固定解析地址、逐跳检查）。它本已随 agentao 传递安装，
     # 显式声明是因为 fetch.py 是核心模块（将来 CLI `import <url>` 复用），不靠传递依赖。
