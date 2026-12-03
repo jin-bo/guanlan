@@ -20,13 +20,14 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass, field
 
 import yaml
 
 from .pages import split_frontmatter
 from .rawio import dump_frontmatter
-from .stdnorm import STD_STRUCT_START_RE, detect_standard
+from .stdnorm import STD_STRUCT_START_RE, detect_standard, drop_empty_pages, strip_toc_leaders
 from .stdnorm import preprocess as std_preprocess
 from .tocnorm import TocReviewer, normalize_by_toc
 
@@ -54,6 +55,8 @@ LINE_NO_RUN_MIN = 5  # 页边行号块：至少连续几行纯数字
 LINE_NO_STEP_RATIO = 0.6  # 行号块里相邻两行「+1」的比例下限（草案行号偶有跳号：2 4 5 6 …）
 INLINE_LINE_NO_RUN_MIN = 4  # 段内行号：至少几个连续递增的数字才删
 INLINE_LINE_NO_GAP = (20, 200)  # 段内相邻两个行号之间的字数（约一行的长度）
+_STD_PAGE_MIN_SUPPORT = 2  # 标准文件页内页码：同一偏移至少在几页上出现（P4.30.2 §2.3）
+_TOC_TITLE_RE = re.compile(r"^(?:目次|目录)(?:[(（]续[)）])?$")  # 续页标题「目次（续）」也是目次页
 
 # 分页锚点：mineru `<!-- page 24 of 539 -->`；pypdf `<!-- page 3 -->` / `<!-- page 3 (no text) -->`。
 PAGE_ANCHOR_RE = re.compile(r"^\s*<!--\s*page\s+(\d+)(?:\s+of\s+(\d+))?(?:\s*\([^)]*\))?\s*-->\s*$")
@@ -183,6 +186,15 @@ class Op:
             "std_appendix": "合并附录标题",
             "std_term": "术语编号与术语合成一行",
             "std_clause": "无标题条降为正文",
+            "std_cover": "删封面行（信息已写进 frontmatter）",
+            "std_imprint": "删版权页",
+            "std_imprint_kept": "疑似版权页（保留）",
+            "std_toc_leader": "去目次点线与页码",
+            "std_empty_page": "去空页锚点",
+            "std_respace": "固定要素标题去空格",
+            "std_ocr_fix": "改正 OCR 编号",
+            "ocr_chatter": "删 OCR 模型自言自语",
+            "ocr_numseq": "删编造的数列行",
         }.get(self.kind, self.kind)
         rule = f"［{self.rule}］" if self.rule else ""
         return f"{label} {where}{rule}：{self.text}"
@@ -395,8 +407,99 @@ def _strip_inline_line_numbers(line: str) -> tuple[str, list[int]]:
     return "".join(out), [int(m.group(1)) for m in hits]
 
 
+def _arabic_page_value(t: str) -> int | None:
+    """只认阿拉伯页码形态（_PAGE_NUMBER_FORMS），罗马页码 → None。"""
+    t = t.strip()
+    for pat in _PAGE_NUMBER_FORMS:
+        m = pat.match(t)
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def _std_roman(t: str) -> int | None:
+    """标准前置页的罗马页码：大写单字母（I/V/X）与全角罗马数字（Ⅰ–Ⅻ）也认（通用规则不认，见 _ROMAN_RE）。"""
+    t = unicodedata.normalize("NFKC", t.strip())
+    if t and _ROMAN_RE.match(t):
+        return _roman_value(t)
+    return None
+
+
+def _std_page_numbers(
+    lines: list[str], kinds: list[str], pages: list[_Page], max_page: int, delete: dict[int, Op]
+) -> None:
+    """P4.30.2 §2.3：标准文件的页码补删（就地加进 `delete`）。
+
+    MinerU 常把页脚页码排进页中间（两段正文之间的独立一行「3」），落不进页首尾窗口；短标准正文只有三四页，
+    凑不够 HEADER_MIN_PAGES 页的偏移证据。标准文件的页码规律固定（前置页罗马、正文阿拉伯从 1 起），所以：
+    - 阿拉伯页码：页内任何位置的**独立**纯数字行（上下都是空行），偏移（印刷页码 − 锚点页号）在
+      ≥ _STD_PAGE_MIN_SUPPORT 页上一致；
+    - 罗马页码：首个阿拉伯页码页之前的独立罗马数字行（大写单字母、全角 Ⅰ 也认）；
+    - 每页最多删一个，取最靠页尾的那个；已按通用规则删过页码的页不再删；
+    - 目次页：条目页码可能单独成行，只删页尾最后一行的罗马页码（目次页自己的页码）。
+    """
+    have = {op.page for op in delete.values() if op.kind == "page_number"}
+    # 通用规则已删的阿拉伯页码（「3」「- 3 -」「第 3 页」都算；罗马的「ii」不算）同样算偏移证据
+    generic_arabic = {
+        op.page: v
+        for op in delete.values()
+        if op.kind == "page_number" and op.page is not None and (v := _arabic_page_value(op.text)) is not None
+    }
+    support: dict[int, set[int]] = {}
+    for page_no, v in generic_arabic.items():
+        support.setdefault(v - page_no, set()).add(page_no)
+    arabic: dict[int, list[tuple[int, int]]] = {}  # 页号 → [(行, 偏移)]
+    roman: dict[int, list[int]] = {}
+    for p in pages:
+        if p.number in have:
+            continue
+        rest = [i for i in p.lines if i not in delete]
+        if any(_TOC_TITLE_RE.match(re.sub(r"[\s#*_]", "", lines[i])) for i in rest):  # 「## **目 次**」也认
+            if rest and kinds[rest[-1]] == "text" and _std_roman(lines[rest[-1]]) is not None:
+                roman.setdefault(p.number, []).append(rest[-1])
+            continue
+        for i in rest:
+            if kinds[i] != "text":
+                continue
+            if not ((i == 0 or kinds[i - 1] in ("blank", "anchor")) and (i + 1 >= len(kinds) or kinds[i + 1] in ("blank", "anchor"))):
+                continue
+            s = lines[i].strip()
+            # isdecimal 而非 isdigit：「①」「²」isdigit 为真但 int() 会抛 ValueError（图注圈号常独占一行）
+            if s.isdecimal() and len(s) <= 3:
+                v = int(s)
+                if 1 <= v <= min(p.number, max_page + PAGE_NUMBER_SLACK):  # 印刷页码不会大于 PDF 页序
+                    arabic.setdefault(p.number, []).append((i, v - p.number))
+            elif _std_roman(s) is not None:
+                roman.setdefault(p.number, []).append(i)
+    # 偏移证据：至少一页是「页内恰有一个候选」的页（或通用规则已删的页），多候选的页只能凑数。
+    # 图注编号「1」「2」逐页重复时，几个候选的偏移会碰巧在两页上一致，但没有单候选页作证；
+    # 而真页码所在的页常另有一个独立数字（第 7 页「6」「3」），完全不认多候选页又会把真页码漏掉
+    anchored = {off for off in support}  # 通用规则的证据本身可靠
+    for no, hits in arabic.items():
+        for _i, off in hits:
+            support.setdefault(off, set()).add(no)
+        if len(hits) == 1:
+            anchored.add(hits[0][1])
+    chosen: dict[int, tuple[int, str]] = {}  # 页号 → (行, 规则)
+    for no, hits in arabic.items():
+        ok = [i for i, off in hits if off in anchored and len(support.get(off, ())) >= _STD_PAGE_MIN_SUPPORT]
+        if ok:
+            chosen[no] = (ok[-1], "标准页码（页内）")
+    # 通用规则删的罗马页码（「ii」「III」）不算阿拉伯页码页，否则前置页的锚会提前，后面的「V」删不到
+    arabic_pages = set(generic_arabic) | set(chosen)
+    first_arabic = min(arabic_pages) if arabic_pages else None
+    for no, idxs in roman.items():
+        # 罗马页码靠「在首个阿拉伯页码页之前」定位前置页；一个阿拉伯页码都没认出时没有这个锚，独立的「V」「X」
+        # 可能是公式量符号、图注，不删
+        if no in chosen or first_arabic is None or no >= first_arabic:
+            continue
+        chosen[no] = (idxs[-1], "标准前置页罗马页码")
+    for no, (i, rule) in chosen.items():
+        delete[i] = Op("page_number", no, lines[i].strip(), rule)
+
+
 def _detect_noise(
-    lines: list[str], kinds: list[str], pages: list[_Page], max_page: int
+    lines: list[str], kinds: list[str], pages: list[_Page], max_page: int, *, standard: bool = False
 ) -> tuple[dict[int, Op], list[Op]]:
     """返回 (待删行 → Op, 只记日志的 Op)。"""
     delete: dict[int, Op] = {}
@@ -432,6 +535,8 @@ def _detect_noise(
     for p, i, off in cands:
         if len(support[off]) >= HEADER_MIN_PAGES:
             delete[i] = Op("page_number", p.number, lines[i].strip())
+    if standard:
+        _std_page_numbers(lines, kinds, content_pages, max_page, delete)
 
     # 2) 页眉/页脚：统计 (键, 位置) 出现在哪些页。标题行可参与（标题形式的页眉），其余结构行不参与。
     occ: dict[tuple[str, str], list[tuple[_Page, int]]] = {}
@@ -548,6 +653,79 @@ def _apply_deletions(lines: list[str], delete: set[int]) -> list[str]:
         elif i - 1 >= 0 and not lines[i - 1].strip() and (i - 1) not in drop:
             drop.add(i - 1)
     return [ln for i, ln in enumerate(lines) if i not in drop]
+
+
+# ── OCR 产物（P4.30.2 §2.8） ─────────────────────────────────────────────────
+
+# OCR 模型在空白页、条码页上「自言自语」：整行英文、句式固定。只认这几种开头，且只在中文为主的文档里删——
+# 英文文档里「The image contains no text…」可能是正文。全字母句「The quick brown fox…」不收：
+# 字体、字符集类文档会把它当示例正文，而 OCR 编出它的证据只有一例（dstation 的人工核对仍会查到）
+# 「contains no / does not contain / has no」后须几词内说到文字：双语标准的英文正文「The image contains no
+# defects larger than…」不是自言自语
+_OCR_CHATTER_RE = re.compile(
+    r"^(?:The (?:provided )?image (?:(?:contains no|does not contain(?: any)?|has no)\s+(?:[A-Za-z-]+\s+){0,3}?"
+    r"(?:text|characters|words|content)\b"
+    r"|is (?:a|an) (?:graphical |blank )?(?:barcode|QR code|blank))"
+    r"|The OCR result should|The Ground Truth image|The following table structure is:"
+    r"|\(\d+\) If the value in the source image is zero)"
+)
+# 编造的数列行：「1. 2. 3. 4. …」8 项以上，整行只有它
+_OCR_NUMSEQ_RE = re.compile(r"^(?:\d+\.\s+){7,}\d+\.?\s*$")
+
+
+def _is_ocr_numseq(s: str) -> bool:
+    """编造的数列：整行 8 项以上、逐项加 1（「1. 2. 3. …」）。不连续的「10. 20. 30. …」可能是真内容，不算。"""
+    if not _OCR_NUMSEQ_RE.match(s):
+        return False
+    nums = [int(x) for x in re.findall(r"\d+", s)]
+    return all(b == a + 1 for a, b in zip(nums, nums[1:]))
+
+
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+_LATIN_WORD_RE = re.compile(r"[A-Za-z]{3,}")
+_OCR_CJK_PARAS = 20  # 含汉字的段落达到这么多，也算中文为主（双语、带大量序列 / 数据行的标准）
+
+
+def _strip_ocr_artifacts(lines: list[str]) -> tuple[list[str], list[Op]]:
+    """删 OCR 模型编造的整行：自言自语（中文为主的文档才删）与「1. 2. 3. …」数列。围栏代码块里不动。
+
+    数列只在它是本页唯一的正文行时删：OCR 是在空白页上编出这一行；答题卡、问卷里的「1. 2. 3. …」
+    有上下文，不删。没有分页锚点的文档因此一行不删。"""
+    kinds = _classify(lines)
+    # 「中文为主」按正文段落计，不按字数：标准里的 HTML 表格、长串字母序列与数据行会让英文字母远多于汉字
+    paras = [ln for ln, k in zip(lines, kinds) if k in ("text", "list")]
+    n_cjk = sum(1 for ln in paras if _CJK_CHAR_RE.search(ln))
+    n_latin = sum(1 for ln in paras if not _CJK_CHAR_RE.search(ln) and _LATIN_WORD_RE.search(ln))
+    cjk_doc = n_cjk >= n_latin or n_cjk >= _OCR_CJK_PARAS
+    # 每页的正文行数（锚点之前不算一页）
+    page_of: list[int | None] = []
+    cur: int | None = None
+    n_text: dict[int, int] = {}
+    for ln, k in zip(lines, kinds):
+        if k == "anchor":
+            m = PAGE_ANCHOR_RE.match(ln)
+            cur = int(m.group(1)) if m else cur
+        elif k not in ("blank", "anchor") and cur is not None:
+            n_text[cur] = n_text.get(cur, 0) + 1
+        page_of.append(cur)
+    page: int | None = None
+    drop: set[int] = set()
+    ops: list[Op] = []
+    for i, (ln, k) in enumerate(zip(lines, kinds)):
+        if k == "anchor":
+            m = PAGE_ANCHOR_RE.match(ln)
+            page = int(m.group(1)) if m else page
+            continue
+        if k not in ("text", "list"):
+            continue
+        s = ln.strip()
+        if _is_ocr_numseq(s) and page_of[i] is not None and n_text.get(page_of[i]) == 1:
+            drop.add(i)
+            ops.append(Op("ocr_numseq", page, s[:40]))
+        elif cjk_doc and not _CJK_CHAR_RE.search(s) and _OCR_CHATTER_RE.match(s):
+            drop.add(i)
+            ops.append(Op("ocr_chatter", page, s[:60]))
+    return (_apply_deletions(lines, drop) if drop else lines), ops
 
 
 # ── 跨页接句（§3.4） ─────────────────────────────────────────────────────────
@@ -742,6 +920,8 @@ def normalize(
             n_footnotes += 1
     if n_footnotes:
         ops.append(Op("footnote", None, f"{n_footnotes} 条", "页脚注 HTML"))
+    lines, ocr_ops = _strip_ocr_artifacts(lines)
+    ops.extend(ocr_ops)
     # 标准文件识别在去噪之前：封面上的标准号行常与每页页眉相同，落在第一页页首窗口里会先被当页眉删掉
     std = detect_standard(lines)
     kinds = _classify(lines)
@@ -749,7 +929,7 @@ def normalize(
 
     n_line_numbers = 0
     if pages:
-        delete, notes = _detect_noise(lines, kinds, pages, total or 0)
+        delete, notes = _detect_noise(lines, kinds, pages, total or 0, standard=std is not None)
         seen: set[int] = set()
         for i in sorted(delete):  # 同一个行号块整块记一条
             if id(delete[i]) not in seen:
@@ -774,7 +954,7 @@ def normalize(
     # 标准文件（P4.30.1）：认出才做行级预处理，让目录比对看到合并好的行（封面在去噪之前已认过）
     if std is not None:
         ops.append(Op("standard", None, std.code))
-        lines, std_ops = std_preprocess(lines)
+        lines, std_ops = std_preprocess(lines, std)
         ops.extend(Op(kind, None, text) for kind, text in std_ops)
     # 按目录规范化标题层级（#175）：在接句之前——目录条目所在行改成标题后，不会被接进上一页的残句
     toc = normalize_by_toc(lines, reviewer=toc_reviewer, line_numbered=n_line_numbers > 0, standard=std is not None)
@@ -784,10 +964,25 @@ def normalize(
         ops.append(Op("toc_review", None, toc.review.split(":", 1)[-1], "目录审校未采用，沿用规则解析"))
     if toc.entries and not toc.applied:
         ops.append(Op("toc_skipped", None, f"目录 {toc.entries} 条，正文命中 {toc.matched} 条", "命中率不足，未按目录改层级"))
+    n_leaders = 0
+    toc_keys: frozenset[str] = frozenset()
+    if std is not None:  # P4.30.2 §2.5：目次页码在定层级时还要用，定完再去
+        region: set[int] = set()
+        lines, n_leaders = strip_toc_leaders(lines, region=region)
+        # 目次条目不以句末标点结尾：页尾一条会被接句接上下一页的条目（「1 范围2 规范性引用文件」）；
+        # 单独成行的条目页码同理（「3」接上续页标题成「3目次（续）」）
+        toc_keys = frozenset(_key(lines[i]) for i in region)
+        if n_leaders:
+            ops.append(Op("std_toc_leader", None, f"{n_leaders} 条"))
     if pages:
         dated = frozenset(_key(o.text) for o in ops if o.kind == "header_date_kept")
-        lines, join_ops = _join_sentences(lines, standard=std is not None, no_join_after=dated)
+        lines, join_ops = _join_sentences(lines, standard=std is not None, no_join_after=dated | toc_keys)
         ops.extend(join_ops)
+    n_empty_pages = 0
+    if std is not None and pages:  # P4.30.2 §2.6：接句之后（接句靠锚点找页尾 / 页首）
+        lines, n_empty_pages = drop_empty_pages(lines)
+        if n_empty_pages:
+            ops.append(Op("std_empty_page", None, f"{n_empty_pages} 页"))
     new_body = "\n".join(lines)
 
     title = h1 or str(old_meta.get("title") or "").strip() or title_hint
@@ -806,6 +1001,9 @@ def normalize(
     }
     if n_ctrl:
         summary["control_chars_removed"] = n_ctrl
+    n_ocr = sum(1 for o in ops if o.kind in ("ocr_chatter", "ocr_numseq"))
+    if n_ocr:
+        summary["ocr_lines_removed"] = n_ocr
     if n_footnotes:
         summary["footnotes_flattened"] = n_footnotes
     if toc.entries:
@@ -817,10 +1015,24 @@ def normalize(
         summary["toc_review"] = toc.review.split(":", 1)[0]
     if std is not None:
         summary["profile"] = "standard"
-        for kind, key in (("std_appendix", "appendices_merged"), ("std_term", "terms_merged"), ("std_clause", "clauses_demoted")):
+        for kind, key in (
+            ("std_appendix", "appendices_merged"),
+            ("std_term", "terms_merged"),
+            ("std_clause", "clauses_demoted"),
+            ("std_imprint", "imprint_pages_removed"),
+            ("std_respace", "headings_respaced"),
+            ("std_ocr_fix", "ocr_numbers_fixed"),
+        ):
             n = sum(1 for o in ops if o.kind == kind)
             if n:
                 summary[key] = n
+        cover = next((o.text for o in ops if o.kind == "std_cover"), None)
+        if cover:
+            summary["cover_lines_removed"] = int(cover.split()[0])
+        if n_leaders:
+            summary["toc_leaders_removed"] = n_leaders
+        if n_empty_pages:
+            summary["empty_pages_removed"] = n_empty_pages
     if provenance is not None:
         # 网址导入：原文自带的 frontmatter 来自对方网站，其中观澜自己会写的出处类键（parsed_by、pages、source_sha256…）
         # 一律不认，免得一份下载来的 Markdown 冒充出处（P4.31 代码评审）

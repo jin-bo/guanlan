@@ -1774,16 +1774,20 @@ def _unit(task: dict) -> str:
     return "篇" if task.get("kind") == "batch" else "份"
 
 
+_TOC_ACTION_KEYS = frozenset({"toc_leaders_removed"})  # `toc_` 开头、却是整理动作计数的键
+
+
 def _normalized_total(task: dict) -> dict:
     """批量：各份整理统计（`docs[i].normalized`）的合计，准备结束时写进顶层 `normalized`（#198）。
 
     只合计整理动作的计数（删了多少页眉、接了多少句……）。目录相关的 `toc_*`（条目数、命中数、是否采用、来源）
     是逐份的性质——两份目录的条目数相加说明不了哪份按目录改了层级——不进顶层，看 `docs[i]`。
+    `toc_leaders_removed`（P4.30.2 去掉的目次点线条数）是整理动作的计数，照常合计。
     """
     total: dict[str, int] = {}
     for d in task.get("docs", []):
         for k, v in (d.get("normalized") or {}).items():
-            if isinstance(v, int) and not isinstance(v, bool) and not k.startswith("toc_"):
+            if isinstance(v, int) and not isinstance(v, bool) and (not k.startswith("toc_") or k in _TOC_ACTION_KEYS):
                 total[k] = total.get(k, 0) + v
     return total
 
