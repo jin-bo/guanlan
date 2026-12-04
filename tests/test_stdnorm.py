@@ -440,6 +440,52 @@ def _std_pages(bodies: list[str]) -> str:
     return "\n".join(out)
 
 
+def test_own_code_header_removed_below_ratio():
+    """§2.9：本标准号单独成行即页眉，不看出现次数（短标准凑不够通用规则的 30%）；标题、加粗、OCR 破折号、Word 书签都认。"""
+    doc = _std_pages(
+        [
+            "## 1 范围\n\n本文件规定了示例要求。",
+            "## GB/T 12345—2020\n\n## 2 要求\n\n应满足 a)。",
+            "**GB/T 12345--2020**<a id=\"SectionMark4\"></a>\n\n## 3 检验\n\n检验应按 2 进行。",
+            "## 4 判定\n\n应符合 3。\n\nGB/T 12345— — 2020",
+            "## 5 记录\n\n应记录。",
+            "## 6 报告\n\n应出具。",
+            "## 7 保存\n\n应保存。",
+        ]
+    )
+    res = normalize(doc, title_hint="x")
+    assert "12345" not in res.body.replace(res.meta["title"], "")
+    assert res.meta["standard"]["code"] == "GB/T 12345—2020"
+    assert res.meta["normalized"]["headers_removed"] >= 3
+    assert "## 2 要求" in res.body and "## 3 检验" in res.body
+
+
+def test_own_code_header_kept_cases():
+    """漏报反例：别的标准号、编号后跟文字的引用条目、代码块、表格行里的本标准号都不删。"""
+    doc = _std_pages(
+        [
+            "## 1 范围\n\n本文件规定了示例要求。",
+            "## 2 规范性引用文件\n\nGB/T 12345—2020 示例要求\n\nGB/T 54321—2019",
+            "## 3 示例\n\n```text\nGB/T 12345—2020\n```\n\n| GB/T 12345—2020 |\n| --- |",
+        ]
+    )
+    lines = normalize(doc, title_hint="x").body.split("\n")
+    assert "GB/T 12345—2020 示例要求" in lines and "GB/T 54321—2019" in lines
+    assert "GB/T 12345—2020" in lines  # 代码块里那一行
+    assert "| GB/T 12345—2020 |" in lines
+
+
+def test_own_code_on_cover_without_anchors_kept():
+    """漏报反例：没有分页锚点时，第一处本标准号是封面上的，留给封面规则处理，这条规则不删。"""
+    from guanlan.stdnorm import _strip_code_headers
+
+    info = detect_standard(["ICS 01.234", "中华人民共和国国家标准", "GB/T 12345—2020", "示例规程", "2020-01-01发布 2020-07-01实施"])
+    assert info is not None
+    lines = ["GB/T 12345—2020", "示例规程", "", "正文。", "", "GB/T 12345—2020", "", "正文二。"]
+    out = _strip_code_headers(list(lines), info, [])
+    assert out.count("GB/T 12345—2020") == 1 and out[0] == "GB/T 12345—2020"
+
+
 def test_std_page_numbers_mid_page_and_roman():
     """MinerU 把页码排进页中间；前言页码是全角罗马数字。"""
     doc = _std_pages(

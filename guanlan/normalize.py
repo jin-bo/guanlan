@@ -187,6 +187,7 @@ class Op:
             "std_term": "术语编号与术语合成一行",
             "std_clause": "无标题条降为正文",
             "std_cover": "删封面行（信息已写进 frontmatter）",
+            "std_header": "删本标准号页眉",
             "std_imprint": "删版权页",
             "std_imprint_kept": "疑似版权页（保留）",
             "std_toc_leader": "去目次点线与页码",
@@ -993,7 +994,9 @@ def normalize(
             ops.append(Op("standard_title_fallback", None, title))
     chars = count_chars(new_body)
     summary = {
-        "headers_removed": sum(1 for o in ops if o.kind == "header"),
+        # P4.30.2 §2.9：标准模式补删的本标准号页眉同样计入（同 §2.7 页码的做法）
+        "headers_removed": sum(1 for o in ops if o.kind == "header")
+        + sum(int(o.text.split()[0]) for o in ops if o.kind == "std_header"),
         "page_numbers_removed": sum(1 for o in ops if o.kind == "page_number"),
         "line_numbers_removed": n_line_numbers,
         "watermarks_removed": sum(1 for o in ops if o.kind == "watermark"),

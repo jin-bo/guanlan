@@ -711,6 +711,45 @@ def _strip_cover(lines: list[str], info: StandardInfo, ops: list[tuple[str, str]
     return _drop(lines, drop)
 
 
+# 本标准号页眉（§2.9）：比较时去掉空白与各种破折号（OCR 把「—」认成「--」「——」「— —」），行尾 Word 书签锚点不算
+_CODE_KEY_DROP_RE = re.compile(r"[\s—–\-－‐‑_]+")
+_BOOKMARK_TAIL_RE = re.compile(r"\s*<a\s+id=\"[^\"]*\"\s*>\s*</a>\s*$")
+
+
+def _code_key(s: str) -> str:
+    return _CODE_KEY_DROP_RE.sub("", _nfkc(s)).upper()
+
+
+def _strip_code_headers(lines: list[str], info: StandardInfo, ops: list[tuple[str, str]]) -> list[str]:
+    """§2.9：正文里单独成行、内容恰为本标准编号的行是页眉，删掉（编号已在 `standard.code`）。
+
+    标题形式（「## GB/T 12345—2020」）、加粗、行尾带 Word 书签锚点的也认。通用页眉规则要求同一行出现在
+    全书 ≥30% 的页上，短标准凑不够，这条不看次数：本标准号单独成行在正文里没有别的用处。
+    不动：封面页（第一页；没有分页锚点时是第一处出现）、代码块、表格行、别的标准号、编号后还跟着文字的行
+    （规范性引用文件条目「GB/T 12345—2020 示例要求」）。"""
+    key = _code_key(info.code)
+    if not key:
+        return lines
+    spans = _page_spans(lines)
+    cover_hi = spans[0][1] if spans else 0
+    fenced = _fenced(lines)
+    skip_first = not spans
+    drop: set[int] = set()
+    for i in range(cover_hi, len(lines)):
+        if i in fenced or "|" in lines[i]:
+            continue
+        s = _clean(_BOOKMARK_TAIL_RE.sub("", lines[i]))
+        if not s or _code_key(s) != key:
+            continue
+        if skip_first:
+            skip_first = False
+            continue
+        drop.add(i)
+    if drop:
+        ops.append(("std_header", f"{len(drop)} 行"))
+    return _drop(lines, drop)
+
+
 def _imprint_marks(lines: list[str], idxs: list[int]) -> list[str]:
     """这几行里出现的不同出版标记（按 _IMPRINT_MARKS 顺序）。逐行找，不把行拼起来找：拼接会凑出跨行的假标记
     （「…公开」+「本标准…」→「开本」，「…确定」+「价格…」→「定价」）。"""
@@ -896,6 +935,7 @@ def preprocess(lines: list[str], info: StandardInfo | None = None) -> tuple[list
     lines = list(lines)
     if info is not None:
         lines = _strip_cover(lines, info, ops)
+        lines = _strip_code_headers(lines, info, ops)
     lines = _strip_imprint(lines, ops, info.name if info is not None else "")
     lines = _respace_fixed(lines, ops)  # 在编号修正之前：「附 录 A」先合成「附录A」，「A. 1」才有旁证
     lines = _fix_ocr_numbers(lines, ops)
