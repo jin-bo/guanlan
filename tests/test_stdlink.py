@@ -225,9 +225,11 @@ def test_relink_rolls_back_when_check_gets_worse(tmp_path, monkeypatch, capsys):
 
 
 def test_cli_wiring():
-    args = build_parser().parse_args(["relink"])
-    assert args.command == "relink" and not needs_kb_lock(args)
-    assert needs_kb_lock(build_parser().parse_args(["relink", "--yes"]))
+    args = build_parser().parse_args(["repair", "links"])
+    assert args.command == "repair" and args.repair_action == "links" and not needs_kb_lock(args)
+    assert needs_kb_lock(build_parser().parse_args(["repair", "links", "--yes"]))
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["repair"])  # 子命令必填
 
 
 def test_module_main_previews(tmp_path, capsys):

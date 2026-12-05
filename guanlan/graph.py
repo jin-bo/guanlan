@@ -84,7 +84,7 @@ class Graph:
     # 建图时用的 P3.8 解析表（键 → owner 路径），供 Web 图谱按名寻址复用、免整库 frontmatter 二次解析（P4.27）。
     resolution: dict[str, str] = field(default_factory=dict)
     # P4.30.3：只由含「/」的标准号链接（`[[GA/T 122]]` → 键「t 122」）产生的断链键。它们不是缺失实体，
-    # `lint` / `heal` 的缺失实体聚合跳过；断链本身照报（`check` 有专门文案，`guanlan relink` 可修）。
+    # `lint` / `heal` 的缺失实体聚合跳过；断链本身照报（`check` 有专门文案，`guanlan repair links` 可修）。
     slash_std_targets: set[str] = field(default_factory=set)
 
 

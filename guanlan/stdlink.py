@@ -7,7 +7,7 @@
   缺失实体聚合跳过它）共用；
 - **找得到**：`std_source_index` 按 source 页的 `title` / `aliases` 开头的标准号建「标准号 → source 页」表；
 - **修得掉**：`plan_relink` / `apply_relink` 把当前断链的标准号链接改成 `[[页名|原文字]]`，库里没有的去括号
-  （`guanlan relink`，默认预览、`--yes` 才写）。
+  （`guanlan repair links`，默认预览、`--yes` 才写）。
 
 代号不靠固定词表，按形状认：两个大写字母（地方标准可带行政区划码）加 `/T` 或 `/Z`（GB/T、GA/T、SF/Z、
 DB11/T…），以及团体标准 `T/<社团代号>`。不含「/」的代号（GB、GA、JJF）不会按路径解析，不在本模块范围。
@@ -101,7 +101,7 @@ def slash_std_hint(raw: str, stem: str) -> str:
     target, _, _ = _link_parts(raw)
     return (
         f"[[{raw.strip()}]] 含「/」，按路径解析成「{stem}」；"
-        f"标准号链接请写 [[页名|{target}]]，库内没有的写纯文字（guanlan relink 可批量修）"
+        f"标准号链接请写 [[页名|{target}]]，库内没有的写纯文字（guanlan repair links 可批量修）"
     )
 
 
@@ -238,7 +238,7 @@ def apply_relink(root: Path, plan: RelinkPlan) -> None:
     if after > before:
         _restore(root, originals)
         raise GuanlanError(
-            f"relink 写后 check 违规数由 {before} 增到 {after}，已全部还原。", exit_code=EXIT_CHECK_FAILED
+            f"repair links 写后 check 违规数由 {before} 增到 {after}，已全部还原。", exit_code=EXIT_CHECK_FAILED
         )
 
 
@@ -262,10 +262,10 @@ def format_plan(plan: RelinkPlan, *, applied: bool, json_output: bool) -> str:
             indent=2,
         )
     if not plan.edits and not plan.skipped:
-        return "✓ relink：没有含「/」的断链。"
+        return "✓ repair links：没有含「/」的断链。"
     links = sum(1 for e in plan.edits if e.action == "link")
     plains = len(plan.edits) - links
-    head = "· relink" + ("" if applied else "（预览，未写盘；确认后加 --yes）")
+    head = "· repair links" + ("" if applied else "（预览，未写盘；确认后加 --yes）")
     head += f"：{'改' if applied else '将改'} {len(plan.edits)} 处（链到 source 页 {links}、改纯文字 {plains}）"
     if plan.skipped:
         head += f"，{len(plan.skipped)} 处未处理"
@@ -279,7 +279,7 @@ def format_plan(plan: RelinkPlan, *, applied: bool, json_output: bool) -> str:
 
 
 def relink_entrypoint(root_dir: str | Path, *, yes: bool, json_output: bool) -> int:
-    """`guanlan relink` 的单一落地：算计划 →（`--yes` 才）写 → 渲染。"""
+    """`guanlan repair links` 的单一落地：算计划 →（`--yes` 才）写 → 渲染。"""
     try:
         root = require_kb_root(root_dir, writable=yes)
         plan = plan_relink(root / "wiki")
@@ -293,7 +293,7 @@ def relink_entrypoint(root_dir: str | Path, *, yes: bool, json_output: bool) -> 
 
 
 def main(argv: list[str] | None = None) -> int:
-    """`python -m guanlan.stdlink` 入口（与 `guanlan relink` 共享 relink_entrypoint）。"""
+    """`python -m guanlan.stdlink` 入口（与 `guanlan repair links` 共享 relink_entrypoint）。"""
     parser = argparse.ArgumentParser(
         prog="python -m guanlan.stdlink",
         description="修含「/」的标准号断链：库内有的链到 source 页，没有的改纯文字（零 LLM，默认预览）。",

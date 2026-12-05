@@ -128,7 +128,8 @@ def _cmd_reindex(args: argparse.Namespace) -> int:
     )
 
 
-def _cmd_relink(args: argparse.Namespace) -> int:
+def _cmd_repair(args: argparse.Namespace) -> int:
+    # 子命令只有 links（P4.30.3 一期）；argparse 已保证 repair_action 必填且合法。
     return relink_entrypoint(args.dir, yes=args.yes, json_output=args.json)
 
 
@@ -542,17 +543,22 @@ def _add_reindex_parser(sub, dir_parent) -> None:
     p.set_defaults(func=_cmd_reindex)
 
 
-def _add_relink_parser(sub, dir_parent) -> None:
-    # relink（P4.30.3 一期 A）：含「/」的标准号断链（[[GA/T 122]] 按路径解析成「t 122」）。
-    # 改的是内容页正文，与 remove 一样默认预览、--yes 才写。
+def _add_repair_parser(sub, dir_parent) -> None:
+    # repair（P4.30.3）：零 LLM 修已入库数据，按对象分子命令（同 trash 的形状）；默认预览、--yes 才写。
+    #   links：含「/」的标准号断链（[[GA/T 122]] 按路径解析成「t 122」）。
     p = sub.add_parser(
-        "relink",
+        "repair",
         parents=[dir_parent],
-        help="修含「/」的标准号断链：库内有的改链 source 页，没有的改纯文字（零 LLM，默认预览）",
+        help="修已入库数据（零 LLM，默认预览、--yes 才写）：links 修含「/」的标准号断链",
     )
-    p.add_argument("--yes", action="store_true", help="确认写盘（不带则只预览、零写盘）")
-    p.add_argument("--json", action="store_true", help="输出 JSON 契约")
-    p.set_defaults(func=_cmd_relink)
+    rs = p.add_subparsers(dest="repair_action", required=True, metavar="{links}")
+    links = rs.add_parser(
+        "links",
+        help="修含「/」的标准号断链：库内有的改链 source 页，没有的改纯文字",
+    )
+    links.add_argument("--yes", action="store_true", help="确认写盘（不带则只预览、零写盘）")
+    links.add_argument("--json", action="store_true", help="输出 JSON 契约")
+    p.set_defaults(func=_cmd_repair)
 
 
 def _add_zip_parser(sub, dir_parent) -> None:
@@ -1021,7 +1027,7 @@ _SUBCOMMAND_BUILDERS = (
     _add_heal_parser,
     _add_audit_parser,
     _add_reindex_parser,
-    _add_relink_parser,
+    _add_repair_parser,
     _add_remove_parser,
     _add_trash_parser,
     _add_search_parser,

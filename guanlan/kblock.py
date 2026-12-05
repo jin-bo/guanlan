@@ -282,7 +282,7 @@ def run_locked(root_dir: str | Path, origin: str, fn: Callable[[], int]) -> int:
 def needs_kb_lock(args: object) -> bool:
     """CLI 哪些子命令持库级锁（P4.30 §6.4，决策P4.30-15）；`args` 是 argparse 解析结果。
 
-    只读预览（`--dry-run`、`remove` / `relink` 不带 `--yes`、普通 `query`）不取锁。`import` 自己管锁
+    只读预览（`--dry-run`、`remove` / `repair` 不带 `--yes`、普通 `query`）不取锁。`import` 自己管锁
     （`--status` 拿不到锁也要能看），不在这里取。`graph` 写 `graph/`，与 Web `/graph` 同样持锁。
     """
     cmd = getattr(args, "command", None)
@@ -292,6 +292,6 @@ def needs_kb_lock(args: object) -> bool:
         return bool(getattr(args, "backfill", False))
     if cmd in ("heal", "audit", "reindex", "convert"):
         return not getattr(args, "dry_run", False)
-    if cmd in ("remove", "relink"):
+    if cmd in ("remove", "repair"):
         return bool(getattr(args, "yes", False))
     return False
