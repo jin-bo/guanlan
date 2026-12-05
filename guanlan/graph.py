@@ -41,6 +41,7 @@ from .pages import (
     resolve_owner,
 )
 from .paths import require_kb_root
+from .stdlink import is_slash_std_link
 
 __all__ = [
     "Node",
@@ -82,6 +83,9 @@ class Graph:
     broken: list[Edge] = field(default_factory=list)  # edges 中 resolved=False 的子集。
     # 建图时用的 P3.8 解析表（键 → owner 路径），供 Web 图谱按名寻址复用、免整库 frontmatter 二次解析（P4.27）。
     resolution: dict[str, str] = field(default_factory=dict)
+    # P4.30.3：只由含「/」的标准号链接（`[[GA/T 122]]` → 键「t 122」）产生的断链键。它们不是缺失实体，
+    # `lint` / `heal` 的缺失实体聚合跳过；断链本身照报（`check` 有专门文案，`guanlan relink` 可修）。
+    slash_std_targets: set[str] = field(default_factory=set)
 
 
 def build_graph(wiki: Path) -> Graph:
@@ -136,6 +140,8 @@ def build_graph(wiki: Path) -> Graph:
     adjacency: dict[str, set[str]] = {nid: set() for nid in node_ids}
     resolved_pairs: set[tuple[str, str]] = set()
     broken_pairs: set[tuple[str, str]] = set()
+    slash_keys: set[str] = set()  # 由含「/」标准号链接产生的断链键
+    other_keys: set[str] = set()  # 由其它写法产生的断链键（同键另有正常写法的，仍算缺失实体）
     for nid, body in bodies:
         # 先过 link_scan_text（与 check / IM 同口径）：整行注释与代码里的 `[[…]]` 不该造出幽灵边/
         # 幽灵断链。lint.broken_link 与 heal 的 missing_entity 都源自本图，故一处修，三处同时不再误报
@@ -147,6 +153,7 @@ def build_graph(wiki: Path) -> Graph:
             owner = resolve_owner(raw, idx)
             if owner is None:
                 broken_pairs.add((nid, target))  # 精确 + fold 皆不中 → 断链边（断链键用 link_stem）。
+                (slash_keys if is_slash_std_link(raw) else other_keys).add(target)
             elif owner in content_path_to_id:
                 tid = content_path_to_id[owner]  # 命中内容页（直接/别名/fold）→ 归到拥有页节点。
                 resolved_pairs.add((nid, tid))
@@ -160,7 +167,14 @@ def build_graph(wiki: Path) -> Graph:
     broken = [e for e in edges if not e.resolved]
 
     nodes.sort(key=lambda n: n.id)
-    return Graph(nodes=nodes, edges=edges, adjacency=adjacency, broken=broken, resolution=idx)
+    return Graph(
+        nodes=nodes,
+        edges=edges,
+        adjacency=adjacency,
+        broken=broken,
+        resolution=idx,
+        slash_std_targets=slash_keys - other_keys,
+    )
 
 
 def _inlink_counts(g: Graph) -> dict[str, int]:

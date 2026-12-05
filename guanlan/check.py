@@ -37,6 +37,7 @@ from .pages import (
     split_frontmatter,
 )
 from .paths import require_kb_root
+from .stdlink import is_slash_std_link, slash_std_hint
 
 # Violation 自 P3 起单一定义在 pages.py（共享原语）；此处 re-export 保持 `from guanlan.check
 # import Violation` 与 gate.py 的 `from .check import Violation` 不变。
@@ -111,9 +112,11 @@ def _check_wikilinks(page: str, body: str, idx: dict[str, str]) -> list[Violatio
         if not stem:
             continue  # 空键（如 [[|别名]]/[[#锚]]）不校验，与历史行为一致。
         if resolve_owner(raw, idx) is None:
-            violations.append(
-                Violation(page, "wikilink.broken", f"[[{raw.strip()}]] 无对应页面")
+            # P4.30.3：含「/」的标准号按路径解析成末段，换一条说明原因的文案（类型不变）。
+            detail = (
+                slash_std_hint(raw, stem) if is_slash_std_link(raw) else f"[[{raw.strip()}]] 无对应页面"
             )
+            violations.append(Violation(page, "wikilink.broken", detail))
     return violations
 
 

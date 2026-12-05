@@ -3,6 +3,13 @@
 本项目所有显著变更记录于此。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。版本号单一来源为 `guanlan/__init__.py`。
 
+## [Unreleased]
+
+### 新增
+
+- **`guanlan relink`：修含「/」的标准号断链**（`guanlan/stdlink.py`，`docs/P4.30.3-标准库维护.md` §1）：`[[GA/T 122]]` 里的「/」被解析器当成路径分隔，页名只剩「t 122」，永远断链，`heal` 还把它排进高频缺失实体去建页。某实际库靠库内脚本修过一轮。现在：`check` 对这类断链说明原因和正确写法（违规类型仍是 `wikilink.broken`）；`lint` / `heal` 的缺失实体不再收这类目标，同一个键另有正常写法引用时照收；`guanlan relink` 按 source 页 `title` / `aliases` 开头的标准号查库，库内有的改成 `[[页名|原文字]]`（链接写了年号取同年号，没写的取库内最新年号，预览里标出来请人确认），库内没有该标准或该年号的去掉括号，同号同年有多页、或不是标准号的含「/」链接只列出、不改。默认预览，`--yes` 才写，写时取库级锁；写后 `check` 违规数若增加，整批还原。代号按形状认（`GB/T`、`GA/T`、`SF/Z`、`DB11/T`、`T/CAS` 等），不维护词表。零 LLM。
+- **conventions 写明标准号链接写法**（`skills/guanlan-wiki/references/conventions.md` §wikilink）：标准号含「/」时写 `[[source 页名|GA/T 122—2021]]`，库外标准写纯文字；旧版被代替时写纯文字加链现行版，不把旧版编号放进新版 `aliases`。已安装的 skill 需 `guanlan install-skill --force`。
+
 ## [0.1.44] - 2026-12-04
 
 ### 变更
