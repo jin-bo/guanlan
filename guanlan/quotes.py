@@ -19,7 +19,9 @@
 `norm()` 两侧共用：剥常见 HTML 标签并解码实体（#249）→ 去上标数字（须在 NFKC 前）→ NFKC → 链接语法取显示文本 → 去 `[1]`～`[999]` 脚注 →
 去 `(未验证)` 标记 → 删全部标点与空白。不做繁简与数字写法互换。
 
-**命中（§3.3）**：全部片段在**同一份** raw 中依次、不重叠出现。**覆盖率（§3.4）**：单份 raw 上 4 字
+**命中（§3.3）**：全部片段在**同一份** raw 中依次、不重叠出现。正文里找不到时，标准 raw（frontmatter 带 `standard:`）
+再在 `standard:` 下的单个值或 `title` 里找：封面行写进这些字段后已从正文删掉（P4.30.3 §3），命中计入
+`passed_frontmatter`。**覆盖率（§3.4）**：单份 raw 上 4 字
 片段的命中比例，取各候选 raw 的最大值，不跨 raw 合计。
 
 **出处范围（§4，决策P3.14-3/6）**，以一行为一个条目：
@@ -42,6 +44,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import datetime
 import html
 import os
 import posixpath
@@ -50,6 +53,8 @@ import sys
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
+
+import yaml
 
 from .errors import EXIT_LINT_FINDINGS, EXIT_OK, GuanlanError
 from .pages import (
@@ -76,6 +81,7 @@ __all__ = [
     "QuotesReport",
     "norm",
     "segments",
+    "source_owner_of",
     "pair_quotes",
     "run_quotes",
     "format_report",
@@ -257,6 +263,7 @@ class _RawStore:
         self._text: dict[str, str] = {}
         self._normed: set[str] = set()
         self.meta: dict[str, str] = {}
+        self._fm: dict[str, list[str]] = {}
         # 真实路径 → 已入库的键：防环会跳过「指向已遍历目录的链接目录」，经另一条路径写的声明靠它找回。
         self.real: dict[str, str] = {}
         self.unreachable: list[str] = []
@@ -334,9 +341,72 @@ class _RawStore:
         except (OSError, ValueError):
             return None
 
+    def fm_values(self, rel: str) -> list[str]:
+        """标准 raw 的封面字段：`standard:` 下的字符串标量（逐层取）与 `title`，归一后返回。（P4.30.3 §3）
+
+        标准 raw 的封面行写进 `standard:` / `title` 后从正文删掉（P4.30.2 §2.1），引英文名、发布日期的引语只能在
+        这里找到。**只认带 `standard:` 的 raw**：普通 raw 的 `title` 可能取自文件名，不是原文，照旧不参与核对。"""
+        if rel not in self._fm:
+            vals: list[str] = []
+
+            def walk(node: object, key: str | None) -> None:
+                if isinstance(node, dict):
+                    for k, v in node.items():
+                        walk(v, str(k))
+                elif isinstance(node, list):
+                    for v in node:
+                        walk(v, key)
+                elif isinstance(node, (str, datetime.date)):
+                    # 未加引号的日期被 YAML 读成 date，按 ISO 写法还原成文本
+                    if n := norm(node if isinstance(node, str) else node.isoformat()):
+                        vals.append(n)
+
+            try:
+                meta = yaml.safe_load(self.meta.get(rel, ""))
+            except yaml.YAMLError:
+                meta = None
+            if isinstance(meta, dict) and isinstance(meta.get("standard"), dict):
+                walk(meta["standard"], None)
+                walk(meta.get("title"), "title")
+            self._fm[rel] = vals
+        return self._fm[rel]
+
+    def hit(self, segs: list[str], rel: str) -> str | None:
+        """命中位置：`"body"`（正文）/ `"frontmatter"`（某一个 frontmatter 值内）/ None。"""
+        if ordered_hit(segs, self.get(rel) or ""):
+            return "body"
+        if any(ordered_hit(segs, v) for v in self.fm_values(rel)):
+            return "frontmatter"
+        return None
+
     def ocr_hint(self, rel: str) -> list[str]:
         lines = self.meta.get(rel, "").splitlines()
         return [ln.strip() for ln in lines if re.match(r"\s*parsed_by\s*:", ln) or _OCR_RE.search(ln)]
+
+
+def source_owner_of(wiki: Path, idx: dict[str, str], target: str) -> str | None:
+    """出处名 → source 页相对库根路径；不是 source 页 → None。（`quotes` 与 `repair raw` 共用）
+
+    出处一律指 source 页：先按 `check._check_sources` 的口径直取 `wiki/sources/<slug>.md`，
+    再退回通用解析。只走 `resolve_owner` 时，同名的 entity/concept 页（health.duplicate_stem）
+    排序在前会抢走解析，source 被当成「非 source 页」丢掉，引语误判 no_source/source_unreadable。
+    限定写法 `[[sources/x]]`、`[[wiki/sources/x.md]]` 同样直取：只走 `resolve_owner` 会按末段取同名页里
+    排序最前的 concepts/x，把明确写了 sources/ 的出处判成 source_unreadable。其他目录前缀不直取。
+    """
+    name = target.split("|", 1)[0].split("#", 1)[0].strip().replace("\\", "/")
+    if name.lower().endswith(".md"):
+        name = name[:-3]
+    head, _, name = name.removeprefix("wiki/").rpartition("/")
+    if head in ("", "sources") and name and name not in (".", ".."):
+        try:
+            # Linux 上超长名（模型臆造的 `[[…]]:N`、`--page`）让 `is_file` 抛 ENAMETOOLONG，当没命中（同 health）。
+            hit = (wiki / "sources" / f"{name}.md").is_file()
+        except OSError:
+            hit = False
+        if hit:
+            return f"wiki/sources/{name}.md"
+    owner = resolve_owner(target, idx)
+    return owner if owner and owner.startswith("wiki/sources/") else None
 
 
 # ---------- 报告 ----------
@@ -427,25 +497,7 @@ def run_quotes(
         return owners[target]
 
     def _source_owner(target: str) -> str | None:
-        # 出处一律指 source 页：先按 `check._check_sources` 的口径直取 `wiki/sources/<slug>.md`，
-        # 再退回通用解析。只走 `resolve_owner` 时，同名的 entity/concept 页（health.duplicate_stem）
-        # 排序在前会抢走解析，source 被当成「非 source 页」丢掉，引语误判 no_source/source_unreadable。
-        # 限定写法 `[[sources/x]]`、`[[wiki/sources/x.md]]` 同样直取：只走 `resolve_owner` 会按末段取同名页里
-        # 排序最前的 concepts/x，把明确写了 sources/ 的出处判成 source_unreadable。其他目录前缀不直取。
-        name = target.split("|", 1)[0].split("#", 1)[0].strip().replace("\\", "/")
-        if name.lower().endswith(".md"):
-            name = name[:-3]
-        head, _, name = name.removeprefix("wiki/").rpartition("/")
-        if head in ("", "sources") and name and name not in (".", ".."):
-            try:
-                # Linux 上超长名（模型臆造的 `[[…]]:N`、`--page`）让 `is_file` 抛 ENAMETOOLONG，当没命中（同 health）。
-                hit = (wiki / "sources" / f"{name}.md").is_file()
-            except OSError:
-                hit = False
-            if hit:
-                return f"wiki/sources/{name}.md"
-        owner = resolve_owner(target, idx)
-        return owner if owner and owner.startswith("wiki/sources/") else None
+        return source_owner_of(wiki, idx, target)
 
     def target_raws(kind: str, target: str) -> list[str]:
         if kind == "raw":
@@ -544,8 +596,11 @@ def run_quotes(
                     counts[kind] += 1
                     findings.append(QuoteFinding(kind=kind, strict=False, strict_reason=_REASONS["unchecked"], **base))
                     continue
-                if any(ordered_hit(segs, raws.get(r) or "") for r in checked):
+                where = next((w for r in checked if (w := raws.hit(segs, r))), None)
+                if where:
                     counts["passed"] += 1
+                    if where == "frontmatter":
+                        counts["passed_frontmatter"] += 1
                     continue
                 if raws.unreachable:
                     counts["scan_incomplete"] += 1
@@ -553,7 +608,7 @@ def run_quotes(
                                                  strict_reason=_REASONS["unchecked"], **base))
                     continue
                 # 范围内的 raw 刚核过、必不命中，不再重扫。
-                hit = next((r for r in raws.keys() if r not in checked and ordered_hit(segs, raws.get(r) or "")), None)
+                hit = next((r for r in raws.keys() if r not in checked and raws.hit(segs, r)), None)
                 if hit is not None:
                     counts["misattributed"] += 1
                     if show_misattributed:
@@ -621,6 +676,7 @@ def format_report(report: QuotesReport, *, json_output: bool) -> str:
     summary = {
         "candidates": report.counts.get("candidates", 0),
         "passed": report.counts.get("passed", 0),
+        "passed_frontmatter": report.counts.get("passed_frontmatter", 0),
         "kinds": {k: report.counts.get(k, 0) for k in
                   ("altered", "unsupported", "misattributed", "no_source", "source_unreadable", "scan_incomplete")},
         "strict_findings": sum(f.strict for f in report.findings),
@@ -640,7 +696,8 @@ def format_report(report: QuotesReport, *, json_output: bool) -> str:
     k = summary["kinds"]
     out = [
         f"· quotes 引语核对：{report.pages_checked} 页，候选引语 {summary['candidates']} 条，"
-        f"逐字通过 {summary['passed']}（{summary['passed'] / n:.1%}）",
+        f"逐字通过 {summary['passed']}（{summary['passed'] / n:.1%}）"
+        + (f"，其中 {summary['passed_frontmatter']} 条命中 raw frontmatter" if summary["passed_frontmatter"] else ""),
         f"  改字／缩写／拼接 altered {k['altered']} · 原文中找不到 unsupported {k['unsupported']}"
         f" · 措辞属实、出处未能核实 {k['misattributed']}",
         f"  未能核对：无出处 {k['no_source']} · 出处不可读 {k['source_unreadable']}"

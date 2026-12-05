@@ -83,7 +83,9 @@ class MissingEntity:
     ref_pages: tuple[str, ...]
 
 
-def _aggregate_missing(g: Graph, *, min_refs: int) -> list[MissingEntity]:
+def _aggregate_missing(
+    g: Graph, *, min_refs: int, include_slash_std: bool = False
+) -> list[MissingEntity]:
     """在**已建好的图**上聚合缺失实体：同一未解析目标被 ≥ `min_refs` 张不同页引用。
 
     `lint` 与 `heal` 的**唯一**聚合点——同一份 `g.broken`、同一阈值口径，永不分叉（决策P3.2-1）。
@@ -92,7 +94,7 @@ def _aggregate_missing(g: Graph, *, min_refs: int) -> list[MissingEntity]:
     node_path = {n.id: n.path for n in g.nodes}
     refs_by_target: dict[str, set[str]] = defaultdict(set)
     for edge in g.broken:
-        if edge.target in g.slash_std_targets:
+        if edge.target in g.slash_std_targets and not include_slash_std:
             continue  # P4.30.3：`[[GA/T 122]]` 的键「t 122」不是缺失实体，不让 heal 去建页
         refs_by_target[edge.target].add(edge.source)
     out: list[MissingEntity] = []
@@ -112,10 +114,13 @@ def missing_entities(
 
 
 def missing_entities_from_graph(
-    g: Graph, *, min_refs: int = MISSING_ENTITY_MIN_REFS
+    g: Graph, *, min_refs: int = MISSING_ENTITY_MIN_REFS, include_slash_std: bool = False
 ) -> list[MissingEntity]:
-    """同 `missing_entities`，但用已建好的图（Web 体检 P4.34 与 lint 共用一张图）。"""
-    return _aggregate_missing(g, min_refs=min_refs)
+    """同 `missing_entities`，但用已建好的图（Web 体检 P4.34 与 lint 共用一张图）。
+
+    `include_slash_std`：连含「/」标准号的断链键（`g.slash_std_targets`）一并聚合——Web 体检按目标列
+    **全部**断链时要用，否则这类断链在体检里整条消失（它们不是缺失实体，但断链照报，P4.30.3）。"""
+    return _aggregate_missing(g, min_refs=min_refs, include_slash_std=include_slash_std)
 
 
 def _build_suggestion_index(

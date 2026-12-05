@@ -26,6 +26,7 @@ from .kblock import needs_kb_lock, run_locked
 from .lint import MISSING_ENTITY_MIN_REFS, lint_entrypoint
 from .query import run_query
 from .quotes import add_quotes_arguments, quotes_entrypoint
+from .rawfix import rawfix_entrypoint
 from .reindex import reindex_entrypoint
 from .stdlink import relink_entrypoint
 from .remove import remove_entrypoint
@@ -129,8 +130,12 @@ def _cmd_reindex(args: argparse.Namespace) -> int:
 
 
 def _cmd_repair(args: argparse.Namespace) -> int:
-    # 子命令只有 links（P4.30.3 一期）；argparse 已保证 repair_action 必填且合法。
-    return relink_entrypoint(args.dir, yes=args.yes, json_output=args.json)
+    # argparse 已保证 repair_action 必填且合法。
+    if args.repair_action == "links":
+        return relink_entrypoint(args.dir, yes=args.yes, json_output=args.json)
+    return rawfix_entrypoint(
+        args.dir, src=args.src, yes=args.yes, json_output=args.json, accept_quotes=args.accept_quotes
+    )
 
 
 def _cmd_remove(args: argparse.Namespace) -> int:
@@ -545,19 +550,28 @@ def _add_reindex_parser(sub, dir_parent) -> None:
 
 def _add_repair_parser(sub, dir_parent) -> None:
     # repair（P4.30.3）：零 LLM 修已入库数据，按对象分子命令（同 trash 的形状）；默认预览、--yes 才写。
-    #   links：含「/」的标准号断链（[[GA/T 122]] 按路径解析成「t 122」）。
+    #   links：含「/」的标准号断链（[[GA/T 122]] 按路径解析成「t 122」），一期 A。
+    #   raw：换入重新整理过的 raw，改 wiki 引文行号、重写 raw_digest；写后核对变差即整批还原，二期 B。
     p = sub.add_parser(
         "repair",
         parents=[dir_parent],
-        help="修已入库数据（零 LLM，默认预览、--yes 才写）：links 修含「/」的标准号断链",
+        help="修已入库数据（零 LLM，默认预览、--yes 才写）：links 修标准号断链，raw 换入重整的 raw 并改引文行号",
     )
-    rs = p.add_subparsers(dest="repair_action", required=True, metavar="{links}")
-    links = rs.add_parser(
-        "links",
-        help="修含「/」的标准号断链：库内有的改链 source 页，没有的改纯文字",
-    )
+    rs = p.add_subparsers(dest="repair_action", required=True, metavar="{links,raw}")
+    links = rs.add_parser("links", help="修含「/」的标准号断链：库内有的改链 source 页，没有的改纯文字")
     links.add_argument("--yes", action="store_true", help="确认写盘（不带则只预览、零写盘）")
     links.add_argument("--json", action="store_true", help="输出 JSON 契约")
+    raw = rs.add_parser(
+        "raw",
+        help="换入重新整理过的 raw：改写 wiki 引文行号、重写未漂移页的 raw_digest，写后核对",
+    )
+    raw.add_argument("--from", dest="src", required=True, help="与 raw/ 同结构的目录（新 raw 树），只处理其中与 raw/ 不同的 .md")
+    raw.add_argument("--yes", action="store_true", help="确认写盘（不带则只预览、零写盘）")
+    raw.add_argument(
+        "--accept-quotes", action="store_true",
+        help="写后引语不符增多时仍保留写入（raw 原文改了时属正常；check/health/漂移源变差仍一律还原）",
+    )
+    raw.add_argument("--json", action="store_true", help="输出 JSON 契约")
     p.set_defaults(func=_cmd_repair)
 
 

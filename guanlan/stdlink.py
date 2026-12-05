@@ -207,6 +207,13 @@ def plan_relink(wiki: Path) -> RelinkPlan:
                 plan.skipped.append(RelinkSkip(rel, line, old, "不是标准号，未处理"))
                 continue
             new, stem, assumed, why = _decide(raw, std_idx)
+            if stem and "|" not in raw:
+                # 改成 `[[页名|显示]]` 会多出一个「|」：表格行里它会把单元格拆成两列（渲染器不认 `[[…]]` 里的竖线）。
+                ls = text.rfind("\n", 0, start) + 1
+                le = text.find("\n", end)
+                row = text[ls : len(text) if le < 0 else le]
+                if "|" in WIKILINK_RE.sub("", row):  # 链接自带的别名竖线不算，剩下的竖线是表格分隔
+                    why = "在表格行里，改成 [[页名|显示]] 会拆列，请人工改"
             if why:
                 plan.skipped.append(RelinkSkip(rel, line, old, why))
                 continue

@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 from guanlan.quotes import (
+    format_report,
     is_label_like,
     is_sequence_label,
     norm,
@@ -171,6 +172,38 @@ def test_raw_frontmatter_is_stripped_before_matching(tmp_path):
     raw = f"---\ntitle: '{Q_OK}'\n---\n\n完全无关的正文内容在这里写着。\n"
     kb = _kb(tmp_path, {"raw/a.md": raw}, {"sources/a.md": _src("raw/a.md", f'正文说"{Q_OK}"。')})
     assert _kinds(run_quotes(kb)) == ["unsupported"]
+
+
+_STD_RAW = (
+    "---\ntitle: GA/T 1—2021 法庭科学甲乙丙丁戊己庚辛检验技术规范\nstandard:\n  code: GA/T 1—2021\n"
+    "  title_en: Forensic sciences—Technical specification for\n    examination of things\n"
+    "  issued: 2021-10-14\n  effective: '2022-05-01'\n  issuer:\n  - 中华人民共和国公安部物证鉴定中心\n---\n\n完全无关的正文内容在这里写着。\n"
+)
+
+
+def test_standard_cover_fields_in_frontmatter_count_as_hit(tmp_path):
+    """P4.30.3 §3：标准 raw 的封面行已移进 `standard:` / `title`，引它们的引语按通过计。"""
+    body = ('英文名“Technical specification for examination of things”，'
+            '发布机关“中华人民共和国公安部物证鉴定中心”，名称“法庭科学甲乙丙丁戊己庚辛检验技术规范”，“2021-10-14 发布，2022-05-01 实施”。')
+    kb = _kb(tmp_path, {"raw/a.md": _STD_RAW}, {"sources/a.md": _src("raw/a.md", body)})
+    rep = run_quotes(kb)
+    assert rep.counts["passed"] == 3 and rep.counts["passed_frontmatter"] == 3
+    assert _kinds(rep) == ["unsupported"]  # 发布、实施日期分在两个值里，「发布」「实施」二字也不在 frontmatter
+    assert "其中 3 条命中 raw frontmatter" in format_report(rep, json_output=False)
+
+
+def test_frontmatter_hit_needs_single_value(tmp_path):
+    """片段须落在**同一个**值里：跨值拼接（英文名 + 发布机关）不算命中。"""
+    body = '"examination of things中华人民共和国公安部物证鉴定中心"'
+    kb = _kb(tmp_path, {"raw/a.md": _STD_RAW}, {"sources/a.md": _src("raw/a.md", body)})
+    assert _kinds(run_quotes(kb)) == ["unsupported"]
+
+
+def test_frontmatter_hit_counts_for_misattributed(tmp_path):
+    """范围外的标准 raw 封面字段命中，同样记 misattributed（措辞属实、出处未能核实）。"""
+    pages = {"sources/b.md": _src("raw/b.md", '引"Technical specification for examination of things"。')}
+    kb = _kb(tmp_path, {"raw/a.md": _STD_RAW, "raw/b.md": RAW_A}, pages)
+    assert run_quotes(kb).counts.get("misattributed") == 1
 
 
 def test_fenced_code_and_short_terms_and_config_pages_are_skipped(tmp_path):

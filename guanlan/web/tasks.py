@@ -95,15 +95,8 @@ def jobs_dir(root: Path) -> Path:
 
 
 def preimage_base(root: Path) -> Path:
-    """本库前像的存放目录：`~/.guanlan/jobs/<库路径摘要>/`（`GUANLAN_JOBS_HOME` 可改根目录，测试用）。
-
-    放在库外：后台任务的 Agent 以 `workspace-write` 运行，会搜索、也可能改写库里的文件；前像若在 `workspace/`
-    下，旧页副本会被它搜到、链接甚至改动。agentao 的写文件工具不限目录，库外并不是「写不到」，只是不会被搜到；
-    防误改另靠清单摘要（见 `TaskStore._check_digest`）。按库路径（realpath）分目录，多个库不混放。"""
-    home = os.environ.get("GUANLAN_JOBS_HOME")
-    base = Path(home) if home else Path.home() / ".guanlan" / "jobs"
-    key = hashlib.sha256(os.path.realpath(str(root)).encode("utf-8")).hexdigest()[:16]
-    return base / key
+    """本库前像的存放目录，见 `preimage.jobs_home`（CLI `repair raw` 也用，故下沉到核心模块）。"""
+    return preimage.jobs_home(root)
 
 
 def preimage_digest(dest: Path) -> str:

@@ -118,11 +118,12 @@ def run_doctor(root: Path) -> dict:
     lint = lint_from_graph(g, suggestions=suggestions)
     # 全部断链按目标聚合（min_refs=1，与 heal / lint 同一聚合点 `_aggregate_missing`）；
     # 被 ≥ MISSING_ENTITY_MIN_REFS 页引用的归「高频缺页」，其余归「其余断链」。
-    by_target = missing_entities_from_graph(g, min_refs=1)
+    # 含「/」的标准号断链（P4.30.3）不是缺失实体、不进 heal，但断链照报：一并聚合，只归「其余断链」。
+    by_target = missing_entities_from_graph(g, min_refs=1, include_slash_std=True)
 
     def _item(m) -> dict:
         sugg = suggestions.get(m.target)
-        frequent = m.ref_count >= MISSING_ENTITY_MIN_REFS
+        frequent = _frequent(m)
         detail = (
             missing_entity_detail(m.target, m.ref_count, sugg)
             if frequent
@@ -135,11 +136,14 @@ def run_doctor(root: Path) -> dict:
             **({"suggestion": sugg} if sugg else {}),
         }
 
-    missing = [m for m in by_target if m.ref_count >= MISSING_ENTITY_MIN_REFS]
+    def _frequent(m) -> bool:
+        return m.ref_count >= MISSING_ENTITY_MIN_REFS and m.target not in g.slash_std_targets
+
+    missing = [m for m in by_target if _frequent(m)]
     # 与 heal worklist 同序（引用数降序、target 升序）：前端每类只渲染前若干条，引用最多的要排在前面。
     missing.sort(key=lambda m: (-m.ref_count, m.target))
     missing_items = [_item(m) for m in missing]
-    broken_items = [_item(m) for m in by_target if m.ref_count < MISSING_ENTITY_MIN_REFS]
+    broken_items = [_item(m) for m in by_target if not _frequent(m)]
 
     health = run_health(wiki)
     index_items = [_finding(f) for f in health.findings if f.kind in INDEX_KINDS]

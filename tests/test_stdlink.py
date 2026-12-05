@@ -198,6 +198,16 @@ def test_relink_ambiguous_left_alone(tmp_path):
     assert not plan.edits and "同号同年有 2 页" in plan.skipped[0].reason
 
 
+def test_relink_skips_table_rows(tmp_path):
+    """表格行里改成 `[[页名|显示]]` 会多一个「|」把单元格拆成两列：跳过、请人工改；去括号的照改。"""
+    root = _kb(tmp_path)
+    _std(root, "GAT-122-2021-a", "GA/T 122—2021 新版")
+    _page(root, "wiki/concepts/甲.md", body="| 标准 | 说明 |\n|---|---|\n| [[GA/T 122]] | [[GA/T 999]] |\n")
+    plan = plan_relink(root / "wiki")
+    assert [(e.old, e.new) for e in plan.edits] == [("[[GA/T 999]]", "GA/T 999")]
+    assert [s.old for s in plan.skipped] == ["[[GA/T 122]]"] and "表格行" in plan.skipped[0].reason
+
+
 def test_relink_keeps_crlf(tmp_path):
     root = _kb(tmp_path)
     _std(root, "GAT-122-2021-a", "GA/T 122—2021 新版")
