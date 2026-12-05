@@ -171,6 +171,48 @@ def test_plan_multi_raw_ambiguous_and_disambiguated(kb):
     assert got == [(2, None, "ambiguous"), (8, 8, "moved")]
 
 
+def test_disambiguation_reaches_unchanged_raw(kb, tmp_path):
+    """多份 raw 时引语出自**没改的**那份：跳过，不报歧义、不错改。"""
+    root, src = kb
+    _raw(root, "raw/c.md", "c1\n第二段正文，讲甲乙丙丁戊己。\n")
+    p = root / "wiki" / "sources" / "ac.md"
+    p.write_text(
+        "---\ntitle: ac\ntype: source\ntags: []\nsources: [ac]\nlast_updated: '2026-12-04'\n---\n\n"
+        "> 原始资料：`raw/std/a.md`\n> 原始资料：`raw/c.md`\n\n正文。\n",
+        encoding="utf-8",
+    )
+    _concept(root, "丙", "说「第二段正文，讲甲」[[ac]]:2。")
+    plan = plan_rawfix(root, src)
+    assert [c for c in plan.cites if c.page.endswith("丙.md")] == []
+
+
+def test_bare_cr_page_line_numbers(kb):
+    """裸 CR 断行的页：frontmatter 行数与正文切行同一口径。"""
+    root, src = kb
+    p = root / "wiki" / "concepts" / "丁.md"
+    p.write_bytes("---\rtitle: 丁\rtype: concept\rsources: [b]\r---\r\r见 [[b]]:2。\r".encode())
+    plan = plan_rawfix(root, src)
+    assert [(c.line, c.old, c.new) for c in plan.cites if c.page.endswith("丁.md")] == [(7, 2, 3)]
+    assert plan.page_texts["wiki/concepts/丁.md"].endswith("见 [[b]]:3。\r")
+
+
+def test_symlinked_raw_refused(kb, tmp_path, capsys):
+    root, src = kb
+    outside = tmp_path / "outside.md"
+    outside.write_text(OLD_B, encoding="utf-8")
+    (root / "raw" / "b.md").unlink()
+    (root / "raw" / "b.md").symlink_to(outside)
+    assert rawfix_entrypoint(root, src=str(src), yes=False, json_output=False) == EXIT_USAGE
+    assert "符号链接" in capsys.readouterr().err
+
+
+def test_unreadable_source_page_skipped(kb):
+    root, src = kb
+    (root / "wiki" / "sources" / "bad.md").write_bytes(b"---\nraw_digest: x\n---\n\xff\xfe")
+    plan = plan_rawfix(root, src)  # 不抛
+    assert {d.page.rsplit("/", 1)[-1] for d in plan.digests} == {"a.md", "b.md"}
+
+
 def test_plan_digest_only_for_undrifted(kb):
     root, src = kb
     page = root / "wiki" / "sources" / "b.md"

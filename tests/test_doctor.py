@@ -66,6 +66,16 @@ def test_broken_links_deduplicated_and_aggregated_by_target(kb) -> None:
     assert cats["missing_entity"]["action"] == "heal" and cats["broken_link"]["action"] == "heal"  # 其余断链以 min_refs=1 进 heal
 
 
+def test_slash_std_links_listed_as_broken_not_missing(kb) -> None:
+    """P4.30.3：`[[GA/T 122]]` 被多页引用也不进「高频缺页」（heal 不建页），但在「其余断链」里照列。"""
+    _link_page(kb, "P1", "GA/T 122")
+    _link_page(kb, "P2", "GA/T 122")
+    cats = _cats(run_doctor(kb))
+    assert cats["missing_entity"]["items"] == []
+    broken = cats["broken_link"]["items"]
+    assert [b["target"] for b in broken] == ["t 122"] and len(broken[0]["ref_pages"]) == 2
+
+
 def test_broken_link_targets_match_check(kb) -> None:
     """钉住决策P3-6：check 的断链（页, 折叠后目标）集合 = 链接图的断链集合。两边分叉时体检会悄悄漏报。"""
     _link_page(kb, "P1", "APEC方式", "甲")

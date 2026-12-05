@@ -59,6 +59,9 @@ __all__ = [
 ]
 
 SIMILAR_MIN = 0.6  # 改动段内找「挪了位置的同一行」的相似度下限
+# 改动段内逐行配对只在按比例对应位置前后这么多行里找：整份重排时改动段可达数千行，全段两两比相似度是平方级（800 行约 7 秒）。
+# 去空白后完全相同的行不受此限（整段查表）。
+MOVE_WINDOW = 200
 _REWRITE = ("ok", "moved", "frontmatter")  # 这三种状态改写行号；其余（gone / blank / out_of_range）只列出
 # 裸行号 `:N` 前一个字符须是这些之一才认作出处：`**：3.1`、`第 5.4.` 这类章条编号不是行号。
 _BARE_PREV_OK = set("…（(、，,–-上篇 \t；;")
@@ -111,6 +114,11 @@ def build_line_map(old_text: str, new_text: str) -> LineMap:
     old, new = old_text.split("\n"), new_text.split("\n")
     out: LineMap = {}
     for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes():
+        if tag != "equal" and j2 > j1:
+            sq = [_squash(new[j]) for j in range(j1, j2)]
+            exact: dict[str, list[int]] = {}
+            for j, t in zip(range(j1, j2), sq):
+                exact.setdefault(t, []).append(j)
         for i in range(i1, i2):
             if tag == "equal":
                 out[i + 1] = (j1 + (i - i1) + 1, "ok")
@@ -120,11 +128,24 @@ def build_line_map(old_text: str, new_text: str) -> LineMap:
                 out[i + 1] = (None, "blank")
                 continue
             best = (0.0, -1)
-            for j in range(j1, j2):
-                t = _squash(new[j])
-                r = 1.0 if (len(s) >= 4 and s in t) else difflib.SequenceMatcher(None, s, t).ratio()
-                if r > best[0]:
-                    best = (r, j)
+            if j2 > j1:
+                # 按比例对应的位置；同样内容的行取离它最近的一行
+                pivot = j1 + (i - i1) * (j2 - j1) // max(1, i2 - i1)
+                if s in exact:
+                    best = (1.0, min(exact[s], key=lambda j: abs(j - pivot)))
+                else:
+                    sm = difflib.SequenceMatcher(None, "", s)
+                    for j in range(max(j1, pivot - MOVE_WINDOW), min(j2, pivot + MOVE_WINDOW + 1)):
+                        t = sq[j - j1]
+                        if len(s) >= 4 and s in t:
+                            r = 1.0
+                        else:
+                            sm.set_seq1(t)
+                            if sm.real_quick_ratio() <= best[0] or sm.quick_ratio() <= best[0]:
+                                continue
+                            r = sm.ratio()
+                        if r > best[0]:
+                            best = (r, j)
             if best[1] >= 0 and best[0] >= SIMILAR_MIN:
                 out[i + 1] = (best[1] + 1, "moved")
             elif (fm := _fm_line(old[i], new)) is not None:
@@ -169,6 +190,9 @@ def _read_changed(root: Path, src: Path, plan: RawfixPlan) -> dict[str, tuple[st
             continue
         rel = "raw/" + p.relative_to(src).as_posix()
         target = root / rel  # 写盘用 --from 里的实际写法；比较一律用 `_k`
+        if target.is_symlink():
+            # 原子换名会把链接本身换成普通文件（不写穿到被链接的文件），还原时也一样：不处理，请人直接改链接目标。
+            raise GuanlanError(f"{rel} 是符号链接，rawfix 不替换链接；请直接改它指向的文件", exit_code=EXIT_USAGE)
         if not target.is_file():
             plan.not_in_raw.append(rel)
             continue
@@ -192,6 +216,15 @@ def plan_rawfix(root: Path, src: Path) -> RawfixPlan:
         return plan
     maps: dict[str, LineMap] = {}
     old_lines = {rel: old.split("\n") for rel, (old, _new) in changed.items()}
+
+    def lines_of(rel: str) -> list[str]:
+        """多份 raw 消歧用：改动的取旧文本，没改的读盘上现文本（读不了当空）。"""
+        if rel not in old_lines:
+            try:
+                old_lines[rel] = (root / rel).read_text(encoding="utf-8-sig").split("\n")
+            except (OSError, UnicodeDecodeError, ValueError):
+                old_lines[rel] = []
+        return old_lines[rel]
 
     def mapn(rel: str, n: int) -> tuple[int | None, str]:
         if rel not in maps:
@@ -219,6 +252,8 @@ def plan_rawfix(root: Path, src: Path) -> RawfixPlan:
     pages = [*iter_pages(wiki), *(p for p in (wiki / "overview.md",) if p.is_file())]
     for path in sorted(pages):
         rel_page = path.relative_to(root).as_posix()
+        if path.is_symlink():
+            continue  # 同 provenance：不改符号链接页（原子写会把链接换成普通文件）
         try:
             raw_text = path.read_bytes().decode("utf-8")
         except (OSError, UnicodeDecodeError):
@@ -233,7 +268,8 @@ def plan_rawfix(root: Path, src: Path) -> RawfixPlan:
             main = sorted({r for s in (srcs if isinstance(srcs, list) else []) if isinstance(s, str)
                            for r in raws_of(source_owner_of(wiki, idx, s))})
         _block, body_part = split_frontmatter(text)
-        start_line = text[: len(text) - len(body_part)].count("\n")  # frontmatter 占的行数
+        # frontmatter 占的行数：与下面切行同一口径（裸 `\r` 也算行尾），否则裸 CR 页的行号错位
+        start_line = len(_EOL_SPLIT.split(text[: len(text) - len(body_part)])[0::2]) - 1
         parts = _EOL_SPLIT.split(text)
         lines, eols = parts[0::2], parts[1::2] + [""]
         masked = _EOL_SPLIT.split(mask_code_spans(strip_html_comments(text)))[0::2]
@@ -298,7 +334,7 @@ def plan_rawfix(root: Path, src: Path) -> RawfixPlan:
                         # 多份 raw：用出处前最近一段引语，在各份旧 raw 的第 n 行里找
                         qs = _QUOTE_RE.findall(line[max(0, pos - 120) : pos])
                         key = _squash(qs[-1])[:8] if qs else ""
-                        cand = [r for r in tg if key and 0 < n <= len(old_lines.get(r, [])) and key in _squash(old_lines[r][n - 1])]
+                        cand = [r for r in tg if key and 0 < n <= len(lines_of(r)) and key in _squash(lines_of(r)[n - 1])]
                         if len(cand) == 1 and cand[0] in changed:
                             own = cand[0]
                         elif len(cand) == 1:
@@ -317,11 +353,17 @@ def plan_rawfix(root: Path, src: Path) -> RawfixPlan:
             plan.page_texts[rel_page] = ("﻿" if bom else "") + "".join(a + b for a, b in zip(lines, eols))
 
     for sp in sorted((wiki / "sources").glob("*.md")):
-        meta, _ = load_page_text(sp.read_text(encoding="utf-8-sig"))
+        try:
+            meta, _ = load_page_text(sp.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeDecodeError):
+            continue  # 读不了的页由 check 报
         d = parse_digest_value((meta or {}).get("raw_digest"))
         if not d or _k(d[0]) not in changed:
             continue
-        before = compute_raw_digest(root / d[0])
+        try:
+            before = compute_raw_digest(root / d[0])
+        except OSError:
+            continue  # 页里写的路径读不到（写法与盘上不一致）：不重写，留给 audit
         action = "restamp" if d[1] == before else "drifted_before"
         plan.digests.append(DigestChange(sp.relative_to(root).as_posix(), d[0], action))
     return plan
