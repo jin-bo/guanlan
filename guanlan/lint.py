@@ -92,6 +92,8 @@ def _aggregate_missing(g: Graph, *, min_refs: int) -> list[MissingEntity]:
     node_path = {n.id: n.path for n in g.nodes}
     refs_by_target: dict[str, set[str]] = defaultdict(set)
     for edge in g.broken:
+        if edge.target in g.slash_std_targets:
+            continue  # P4.30.3：`[[GA/T 122]]` 的键「t 122」不是缺失实体，不让 heal 去建页
         refs_by_target[edge.target].add(edge.source)
     out: list[MissingEntity] = []
     for target in sorted(refs_by_target):

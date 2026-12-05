@@ -27,6 +27,7 @@ from .lint import MISSING_ENTITY_MIN_REFS, lint_entrypoint
 from .query import run_query
 from .quotes import add_quotes_arguments, quotes_entrypoint
 from .reindex import reindex_entrypoint
+from .stdlink import relink_entrypoint
 from .remove import remove_entrypoint
 from .trash import add_trash_arguments, trash_entrypoint
 from .search import search_entrypoint
@@ -125,6 +126,11 @@ def _cmd_reindex(args: argparse.Namespace) -> int:
     return reindex_entrypoint(
         args.dir, prune=args.prune, dry_run=args.dry_run, json_output=args.json
     )
+
+
+def _cmd_repair(args: argparse.Namespace) -> int:
+    # 子命令只有 links（P4.30.3 一期）；argparse 已保证 repair_action 必填且合法。
+    return relink_entrypoint(args.dir, yes=args.yes, json_output=args.json)
 
 
 def _cmd_remove(args: argparse.Namespace) -> int:
@@ -535,6 +541,24 @@ def _add_reindex_parser(sub, dir_parent) -> None:
     )
     p.add_argument("--json", action="store_true", help="输出 JSON 契约")
     p.set_defaults(func=_cmd_reindex)
+
+
+def _add_repair_parser(sub, dir_parent) -> None:
+    # repair（P4.30.3）：零 LLM 修已入库数据，按对象分子命令（同 trash 的形状）；默认预览、--yes 才写。
+    #   links：含「/」的标准号断链（[[GA/T 122]] 按路径解析成「t 122」）。
+    p = sub.add_parser(
+        "repair",
+        parents=[dir_parent],
+        help="修已入库数据（零 LLM，默认预览、--yes 才写）：links 修含「/」的标准号断链",
+    )
+    rs = p.add_subparsers(dest="repair_action", required=True, metavar="{links}")
+    links = rs.add_parser(
+        "links",
+        help="修含「/」的标准号断链：库内有的改链 source 页，没有的改纯文字",
+    )
+    links.add_argument("--yes", action="store_true", help="确认写盘（不带则只预览、零写盘）")
+    links.add_argument("--json", action="store_true", help="输出 JSON 契约")
+    p.set_defaults(func=_cmd_repair)
 
 
 def _add_zip_parser(sub, dir_parent) -> None:
@@ -1003,6 +1027,7 @@ _SUBCOMMAND_BUILDERS = (
     _add_heal_parser,
     _add_audit_parser,
     _add_reindex_parser,
+    _add_repair_parser,
     _add_remove_parser,
     _add_trash_parser,
     _add_search_parser,
