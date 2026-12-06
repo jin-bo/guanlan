@@ -3,7 +3,7 @@
 本项目所有显著变更记录于此。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。版本号单一来源为 `guanlan/__init__.py`。
 
-## [Unreleased]
+## [0.1.45] - 2026-12-05
 
 ### 新增
 
@@ -11,7 +11,6 @@
 - **`guanlan repair raw`：换入重新整理过的 raw，改写 wiki 引文行号**（`guanlan/rawfix.py`，`docs/P4.30.3-标准库维护.md` §2）：上游整理规则升级、或手工修了转换缺陷之后，raw 行号整体移动，wiki 里的出处行号随之错位，`audit` 报全部漂移。`--from` 给一个与 `raw/` 同结构的新 raw 目录，只处理其中与现有 raw 不同的 `.md`：逐份建新旧行对照（相等段直接对应；改动段内找相似的挪位行；封面行进了 frontmatter 的指向对应键），改写 `[[source]]:N`、`` `raw/x.md`:N ``、不带反引号的 `raw/x.md:N`、`raw/…:N`、裸 `:N` 与区间 `:N–M` 的后半；行已消失、指向空行、多份 raw 分不清的只列出、不改。只给改前未漂移的 source 页重写 `raw_digest`。默认预览，`--yes` 才写，取库级锁，前像（改动文件原字节 + `plan.tsv`）存库外 `~/.guanlan/jobs/`。写后 `check` 违规、`health` 建议增加或出现新漂移源一律按前像还原；`quotes` 逐字通过减少默认也还原并逐条列出新增不符引语，raw 正文确实改了时加 `--accept-quotes` 保留。回放某实际库 2026-12-03 的三轮整理（58 / 150 / 751 份 raw），与当时库内脚本的结果逐文件比对：差异只在区间后半（当时漏改，留下越界行号）与指向已删行的出处（当时就近改号）；`check` / `health` / 漂移源三轮都不变。零 LLM。
 - **`quotes` 认标准 raw 的封面字段**（`guanlan/quotes.py`，`docs/P4.30.3-标准库维护.md` §3）：P4.30.2 把封面行写进 `standard:` / `title` 后从正文删掉，引英文名、发布机关的引语就判成不符。现在正文里找不到时，对带 `standard:` 的 raw 再在 `standard:` 下的单个值或 `title` 里找，命中计为通过，`--json` 的 `summary` 新增 `passed_frontmatter`。普通 raw 的 frontmatter 仍不参与；片段须落在同一个值里。某实际库全库：逐字通过 8877 → 8928，不符项减少 41 条，无新增。
 - **conventions 写明标准号链接写法**（`skills/guanlan-wiki/references/conventions.md` §wikilink）：标准号含「/」时写 `[[source 页名|GA/T 122—2021]]`，库外标准写纯文字；旧版被代替时写纯文字加链现行版，不把旧版编号放进新版 `aliases`。已安装的 skill 需 `guanlan install-skill --force`。
-
 - **`guanlan repair links --all-std`：也修不含「/」的标准号断链**（`guanlan/stdlink.py`，`docs/P4.30.3-标准库维护.md` §1.4）：某实际库修完 661 处含「/」的断链后，还有 3,825 处是模型为避开「/」写的 `[[GA-T 5001 …]]`、`[[GB-T 6001]]`，以及 `[[GA 3001]]`、`[[GB 7001]]` 这类本就不带「/」的代号。`--all-std` 按同一套规则处理：库内有的链 source 页，没有的去括号；短横写法与斜杠写法同键。识别 GA-T/GB-T 等短横写法、两字母代号（编号至少 3 位，`PM 2.5` 不算）、JJF/JJG、地方标准 DB、ISO/IEC。默认（不带 `--all-std`）行为不变。
 - **`repair links` 认 source 页对应 raw 的 `standard.code`**：title 没以标准号开头的 source 页（模型改写了标题），按 `raw_digest` 指向的 raw 封面字段仍能认出来。
 - **快速收录的摘要清洗与提示词收紧**（`guanlan/flash.py`，`docs/P5.6-快速收录.md` D18）：`index_summary` 里的 `[[目标|显示]]` 原先被中和方括号漏成「［［…|…］］」，现在先换成显示文字；超长摘要优先截在句读处。提示词要求摘要 100 字以内、不重复标题里的标准号、不写「推荐性行业标准」类套话；引号只用于逐字原文；`tags` 词表标签不写成 `[[ ]]`。资料是标准文件（frontmatter 有 `standard.code`）时，候选页 title 须以标准号开头，不符进自愈轮。
