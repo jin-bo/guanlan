@@ -23,6 +23,7 @@
 
 ### 修复
 
+- **Web 上子目录源的嵌图不再裂图**（`guanlan/web/helpers.py`）：一键导入的批次/拆分件落在 `raw/<子目录>/`，嵌图在 `raw/<子目录>/images/<slug>/`，而 raw 预览按 `raw/` 根解析相对路径、`/api/raw/image` 只认 `raw/images/`，wiki 页和 raw 预览里的这类图都裂了。现在预览按 md 所在目录解析，端点放行 `raw/` 内任一 `images/` 子树（仍只服务图像扩展名，子目录里的 md 源取不出）；图 src 含 NUL 等非法字符时预览不再 500。
 - **`quotes --json` 漏列 misattributed 条目**（`guanlan/quotes.py`）：`summary.kinds.misattributed` 计了数，`findings` 里却没有对应条目，无从定位。`--json` 现在恒列出（strict 恒假，不影响 `ok`）。
 - **表格里的 `[[目标\|别名]]` 不再断链**（`guanlan/pages.py` `split_wikilink`）：表格把未转义的 `|` 当列分隔，带别名的链接只能写 `\|`；解析器原先把 `\` 留在目标尾部（`GA-T 7201\`），于是不转义破表、转义断链。现在 check / graph / heal / Web / IM / quotes / conflicts 统一经 `split_wikilink` 认转义竖线；Web 渲染另把 markdown 转义占位符还原后再解析。`repair links` 在表格行里不再跳过，改写成 `[[页名\|显示]]`。conventions 写明表格里这样写。
 
