@@ -104,44 +104,76 @@ def _image_file_response(target: Path) -> FileResponse:
     return FileResponse(target, media_type=mime)
 
 
-def _safe_raw_image(root: Path, rel: str) -> Path:
-    """把 raw 预览的图片 `rel` 解析为 `raw/images/` 内存在的文件；越界 409、缺失 404（只读，穿越防御）。
+def _raw_image_rel(raw: Path, candidate: Path) -> str | None:
+    """`candidate` resolve 后落在 `raw/` 内某个 `images/` 子树里 → 返回相对 `raw/` 的 posix 路径，否则 None。
 
-    `rel` 是 raw md 内重写后的相对路径（如 `images/<slug>/<slug>-1.jpg`，相对 `raw/`）。**夹在
-    `raw/images/` 子树**（而非整个 `raw/`）——只服务 convert 随源落盘的嵌图，绝不经本端点漏出
-    `raw/*.md` 源文本或其它文件。扩展名白名单在端点再判（镜像 `/api/workspace/raw`）。
+    convert/import 把嵌图落在 **md 同级** 的 `images/<slug>/`（`imageio._images_dir`）：平铺源是
+    `raw/images/<slug>/`，导入批次/拆分落到子目录的源是 `raw/<子目录>/images/<slug>/`。故只要求路径里
+    文件之前有一级名为 `images` 的目录——不限于 `raw/images/`，否则子目录源的图全裂。`raw/*.md` 源文本
+    不满足此条件，且端点另有图像扩展名白名单，两道一起杜绝借端点漏源。
     """
-    images = (root / "raw" / "images").resolve()
-    candidate = (root / "raw" / rel).resolve()
     try:
-        candidate.relative_to(images)
-    except ValueError:
+        # resolve 在这里做并兜住异常：src/参数里含 NUL 等非法字符时 realpath 抛 ValueError/OSError，
+        # 不兜会让整页预览 500——按「不在 images/ 子树」处理（改写原样保留 / 端点 409）。
+        rel = candidate.resolve().relative_to(raw)
+    except (ValueError, OSError):
+        return None
+    if "images" not in rel.parts[:-1]:
+        return None
+    return rel.as_posix()
+
+
+def _safe_raw_image(root: Path, rel: str) -> Path:
+    """把 raw 预览的图片 `rel` 解析为 `raw/` 内某个 `images/` 子树里存在的文件；越界 409、缺失 404。
+
+    `rel` 是相对 `raw/` 的路径（如 `images/<slug>/<slug>-1.jpg`、子目录源的
+    `<子目录>/images/<slug>/<slug>-1.png`）。**夹在 `images/` 子树**（见 `_raw_image_rel`）——只服务
+    convert 随源落盘的嵌图，绝不经本端点漏出 `raw/*.md` 源文本。扩展名白名单在端点再判。
+    """
+    raw = (root / "raw").resolve()
+    hit = _raw_image_rel(raw, root / "raw" / rel)
+    if hit is None:
         raise HTTPException(
-            status_code=409, detail=f"路径越界（须在 raw/images/ 内）：{rel}"
-        ) from None
+            status_code=409, detail=f"路径越界（须在 raw/ 内的 images/ 目录下）：{rel}"
+        )
+    candidate = raw / hit
     if not candidate.is_file():
         raise HTTPException(status_code=404, detail=f"raw 图片不存在：{rel}")
     return candidate
 
 
 def _wiki_image_src(root: Path, page_file: Path):
-    """供 wiki 页渲染把 `../../raw/images/<slug>/…` 相对嵌图改写为只读 `/api/raw/image` 端点 URL。
+    """供 wiki 页渲染把 `../../raw/…/images/<slug>/…` 相对嵌图改写为只读 `/api/raw/image` 端点 URL。
 
-    ingest（按 skill 约定）在 wiki 页里用 `../../raw/images/<slug>/<文件名>` 引用随源落盘的嵌图——
-    浏览器无法解析这种库内相对路径（页在 `wiki/<类型>/`、图在 `raw/images/`），不改写就渲染成裂图。
-    解析 src **相对页文件父目录**、`resolve()` 后须落在 `raw/images/` 子树内才改写（路径穿越防御，
-    `/api/raw/image` 的 `_safe_raw_image` 再校验一次）；不指向 raw/images/ 的相对图原样保留（不裂得更糟）。
+    ingest（按 skill 约定）在 wiki 页里用 `../../raw/images/<slug>/<文件名>`（子目录源则是
+    `../../raw/<子目录>/images/<slug>/…`）引用随源落盘的嵌图——浏览器无法解析这种库内相对路径，
+    不改写就渲染成裂图。解析 src **相对页文件父目录**、`resolve()` 后须落在 `raw/` 内某个 `images/`
+    子树（`_raw_image_rel`）才改写（路径穿越防御，端点的 `_safe_raw_image` 再校验一次）；否则原样保留。
     """
     raw = (root / "raw").resolve()
-    raw_images = (root / "raw" / "images").resolve()
 
     def _src(rel: str) -> str:
-        candidate = (page_file.parent / rel).resolve()
-        try:
-            candidate.relative_to(raw_images)
-        except ValueError:
-            return rel  # 不在 raw/images/ 内（外链已被 _is_relative_local 排除）→ 原样
-        return "/api/raw/image?path=" + quote(candidate.relative_to(raw).as_posix())
+        hit = _raw_image_rel(raw, page_file.parent / rel)
+        if hit is None:
+            return rel  # 不在 raw/ 的 images/ 子树内（外链已被 _is_relative_local 排除）→ 原样
+        return "/api/raw/image?path=" + quote(hit)
+
+    return _src
+
+
+def _raw_file_image_src(root: Path, raw_file: Path):
+    """供 raw 预览把 md 内 `images/<slug>/…` 相对嵌图改写为 `/api/raw/image` 端点 URL。
+
+    相对路径按 **raw 文件所在目录** 解析（子目录源的图在 `raw/<子目录>/images/…`），再换算成相对
+    `raw/` 的端点参数；不落在 raw/ 的 images/ 子树内则原样保留。
+    """
+    raw = (root / "raw").resolve()
+
+    def _src(rel: str) -> str:
+        hit = _raw_image_rel(raw, raw_file.parent / rel)
+        if hit is None:
+            return rel
+        return "/api/raw/image?path=" + quote(hit)
 
     return _src
 

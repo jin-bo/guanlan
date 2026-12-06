@@ -16,7 +16,6 @@ import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Literal
-from urllib.parse import quote
 
 import anyio
 from agentao.cancellation import AgentCancelledError
@@ -78,6 +77,7 @@ from .helpers import (
     _message_text,
     _report_response,
     _safe_raw_file,
+    _raw_file_image_src,
     _safe_raw_image,
     _safe_wiki_file,
     _sse,
@@ -631,7 +631,7 @@ def create_app(
     @app.get("/api/page")
     async def api_page(path: str = Query(..., description="相对知识库根的页面路径")) -> dict:
         page_file = _safe_wiki_file(root, path)  # 同步、廉价；越界/缺失即抛 HTTPException。
-        # 把 wiki 页里 `../../raw/images/<slug>/…` 嵌图改写为只读 /api/raw/image 端点，使浏览器可显示
+        # 把 wiki 页里 `../../raw/[<子目录>/]images/<slug>/…` 嵌图改写为只读 /api/raw/image 端点，使浏览器可显示
         # ingest 随源保留的嵌图（决策P5.2.1 / SKILL.md 约定）；阻塞读盘/渲染卸到线程（决策P4-2）。
         image_src = _wiki_image_src(root, page_file)
 
@@ -655,7 +655,7 @@ def create_app(
         raw_file = _safe_raw_file(root, name)  # 越界 409 / 非 md·缺失 404
         # 库内相对 `<img src>`（P5.2.1 落的 images/<slug>/…）改写指向只读图片端点，使预览能显示嵌图;
         # `allow_tables` 放行 mineru/marker emit 的复杂 `<table>` HTML（allowlist 消毒后还原）。
-        image_src = lambda rel: "/api/raw/image?path=" + quote(rel)  # noqa: E731
+        image_src = _raw_file_image_src(root, raw_file)  # 按 raw 文件所在目录解析（子目录源）
 
         def _render():
             return render_page(
@@ -664,12 +664,12 @@ def create_app(
 
         return await anyio.to_thread.run_sync(_render)
 
-    # raw 嵌图原字节（只读，配合 /api/raw/file 预览显示 P5.2.1 随源落盘的 raw/images/ 图）：path-contained
-    # 到 raw/images/ 子树、且只服务图像扩展名（_RAW_IMAGE_EXT_TO_MIME）——非图/越界一律 4xx，绝不漏出
+    # raw 嵌图原字节（只读，配合 /api/raw/file 预览显示 P5.2.1 随源落盘的 raw/[<子目录>/]images/ 图）：path-contained
+    # 到 raw/ 内某个 images/ 子树、且只服务图像扩展名（_RAW_IMAGE_EXT_TO_MIME）——非图/越界一律 4xx，绝不漏出
     # raw/*.md 源或它处文件。纯读、不入队/不取快照，reader 下仍注册（非写，与 /api/raw/file 同读线）。
     @app.get("/api/raw/image")
     async def api_raw_image(
-        path: str = Query(..., description="raw/images/ 内的图像文件相对路径"),
+        path: str = Query(..., description="raw/ 内某个 images/ 目录下的图像文件相对路径（相对 raw/）"),
     ) -> FileResponse:
         target = _safe_raw_image(root, path)  # 越界 409 / 缺失 404
         return _image_file_response(target)  # 白名单 404 + svg 安全交付（共用归口）

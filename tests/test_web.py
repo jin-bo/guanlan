@@ -955,6 +955,39 @@ def test_api_raw_image_traversal_and_containment(client, kb) -> None:
     ).status_code == 409
 
 
+def test_api_raw_file_subdir_source_image_end_to_end(client, kb) -> None:
+    """子目录源（import 批次/拆分落 `raw/<书>/`）：图在 `raw/<书>/images/<slug>/`，预览须按 md
+    所在目录解析相对路径并经端点取到字节（修复前按 raw/ 根解析 + 端点只认 raw/images/ → 裂图）。"""
+    img = kb / "raw" / "书" / "images" / "书-02" / "书-02-1.png"
+    img.parent.mkdir(parents=True)
+    img.write_bytes(b"SUBDIR-IMG")
+    (kb / "raw" / "书" / "书-02.md").write_text(
+        "![Image block](images/书-02/书-02-1.png)\n", encoding="utf-8"
+    )
+    html = client.get("/api/raw/file", params={"name": "书/书-02.md"}).json()["html"]
+    m = re.search(r'src="(/api/raw/image\?path=[^"]+)"', html)
+    assert m, html
+    resp = client.get(m.group(1))
+    assert resp.status_code == 200 and resp.content == b"SUBDIR-IMG"
+
+
+def test_api_raw_image_subdir_md_still_contained(client, kb) -> None:
+    """放宽到「任一 images/ 子树」后，子目录里的 raw md 源仍不能经图片端点取出（409）。"""
+    (kb / "raw" / "书").mkdir()
+    (kb / "raw" / "书" / "secret.md").write_text("机密\n", encoding="utf-8")
+    assert client.get(
+        "/api/raw/image", params={"path": "书/secret.md"}
+    ).status_code == 409
+
+
+def test_api_raw_file_nul_image_src_does_not_500(client, kb) -> None:
+    """raw md 的图 src 含 NUL（resolve 会抛 ValueError）→ 预览仍 200、该 src 不改写为端点。"""
+    (kb / "raw" / "坏图.md").write_text("![x](images/a\x00b.png)\n", encoding="utf-8")
+    resp = client.get("/api/raw/file", params={"name": "坏图.md"})
+    assert resp.status_code == 200
+    assert "/api/raw/image" not in resp.json()["html"]
+
+
 def test_api_raw_image_rejects_non_image_and_missing(client, kb) -> None:
     """raw/images/ 内非图像扩展名 → 404；缺失 → 404。"""
     bad = kb / "raw" / "images" / "报告" / "报告-1.txt"
@@ -5803,6 +5836,22 @@ def test_wiki_page_rewrites_raw_image_to_endpoint(client, kb) -> None:
     assert "../../raw/images" not in data["html"]  # 库内相对路径已改写、不再裸留
     r = client.get("/api/raw/image", params={"path": "images/报告/报告-1.jpg"})
     assert r.status_code == 200 and r.content == b"\x89PNG\r\n\x1a\nXX"
+
+
+def test_wiki_page_rewrites_subdir_raw_image(client, kb) -> None:
+    """wiki 页引用子目录源的图 `../../raw/<书>/images/<slug>/x.png` → 也改写为端点、可取到字节。"""
+    img = kb / "raw" / "书" / "images" / "书-02" / "书-02-1.png"
+    img.parent.mkdir(parents=True)
+    img.write_bytes(b"WIKI-SUB")
+    write_page(
+        kb, "wiki/sources/书-02.md", type="source",
+        body="![图](../../raw/书/images/书-02/书-02-1.png)",
+    )
+    html = client.get("/api/page", params={"path": "wiki/sources/书-02.md"}).json()["html"]
+    m = re.search(r'src="(/api/raw/image\?path=[^"]+)"', html)
+    assert m, html
+    r = client.get(m.group(1))
+    assert r.status_code == 200 and r.content == b"WIKI-SUB"
 
 
 def test_wiki_page_leaves_external_image_untouched(client, kb) -> None:
