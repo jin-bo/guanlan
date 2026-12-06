@@ -122,8 +122,8 @@ def variant_groups(targets: Iterable[tuple[str, int]]) -> list[VariantGroup]:
             if bases[i] == bases[j]:
                 union(i, j)
                 continue
-            s, l, si, li = (a, b, i, j) if len(a) <= len(b) else (b, a, j, i)
-            if len(s) >= _MIN_AFFIX and len(l) > len(s) and (l.startswith(s) or l.endswith(s)):
+            s, lg, si, li = (a, b, i, j) if len(a) <= len(b) else (b, a, j, i)
+            if len(s) >= _MIN_AFFIX and len(lg) > len(s) and (lg.startswith(s) or lg.endswith(s)):
                 affix.setdefault(si, []).append(li)
                 continue
             if _close(a, b):
