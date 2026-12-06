@@ -40,6 +40,7 @@ __all__ = [
     "Violation",
     "Finding",
     "WIKILINK_RE",
+    "split_wikilink",
     "strip_html_comments",
     "mask_code_spans",
     "code_span_wikilink",
@@ -577,9 +578,25 @@ def page_type(meta: dict | None) -> str:
     return "unknown"
 
 
+# `[[目标|别名]]` 的别名分隔符：`|` 或表格里转义写的 `\|`。GFM 表格把未转义的 `|` 当列分隔，表格行里
+# 带别名的链接只能写成 `[[目标\|别名]]`；不认转义的话 `\` 会留在目标尾部（`GA-T 7201\`），转义就断链、
+# 不转义就破表。只认**第一个**分隔符前紧贴的一个 `\`；目标内部的 `\` 照旧按路径分隔符处理（见 link_stem）。
+_LINK_PIPE_RE = re.compile(r"\\?\|")
+
+
+def split_wikilink(raw: str) -> tuple[str, str | None]:
+    """`[[raw]]` 拆成 (目标（含 `#锚点`，未 strip）, 别名或 None)。认表格转义 `[[目标\\|别名]]`。
+
+    全仓解析 `|别名` 的唯一归口：check / graph / Web / IM / quotes / conflicts / repair links 都经这里，
+    免得一处认转义、一处把 `\\` 当目标的一部分。
+    """
+    parts = _LINK_PIPE_RE.split(raw, maxsplit=1)
+    return (parts[0], parts[1]) if len(parts) == 2 else (raw, None)
+
+
 def link_stem(target: str) -> str:
-    """把 `[[…]]` 目标归一为解析键：剥 `|别名`、`#锚点` 与可选 `.md` 后缀，取末段并小写。"""
-    target = target.split("|", 1)[0].split("#", 1)[0].strip()
+    """把 `[[…]]` 目标归一为解析键：剥 `|别名`（含表格转义 `\\|`）、`#锚点` 与可选 `.md` 后缀，取末段并小写。"""
+    target = split_wikilink(target)[0].split("#", 1)[0].strip()
     target = target.replace("\\", "/").rsplit("/", 1)[-1]
     if target.lower().endswith(".md"):
         target = target[:-3]

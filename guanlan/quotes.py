@@ -33,7 +33,7 @@
 - 后面不跟 `:N` 的 `[[链接]]` 不作出处；出处到 raw 的映射复用 `sourcepage.claimed_raw_paths`；
 - 带名出处映射不到任何可读 raw → `source_unreadable`，不回退、不扩大范围；
 - **出处只用来缩小核对范围**：范围外逐字命中算措辞属实，记 `misattributed`，只计数，
-  `--show-misattributed` 才逐条列出，恒不计入 strict。
+  `--show-misattributed` 才逐条列出（`--json` 恒列出，免得 summary 有数、findings 查不到），恒不计入 strict。
 
 **OCR 提示（§5.4）**：`ocr_hint` 原样展示命中 raw 的 frontmatter 中 `parsed_by` 行与含 `ocr` 字样的行；
 只有提示文本里出现 `ocr` 这个词（不分大小写，以它为词头或词尾——至少一侧不紧挨英文字母：`pdf-ocr`、
@@ -67,6 +67,7 @@ from .pages import (
     report_dict,
     resolve_owner,
     split_frontmatter,
+    split_wikilink,
     strip_html_comments,
     validate_page_arg,
 )
@@ -97,7 +98,8 @@ TOP_PAGES = 15
 STRICT_LIST = 50
 
 # ---------- §3.2 归一 ----------
-_LINK_RE = re.compile(r"\[\[([^\]|]*)(?:\|([^\]]*))?\]\]")
+# 目标段不吃别名分隔符前紧贴的 `\`：表格里写的 `[[目标\|别名]]`（见 `pages.split_wikilink`）。
+_LINK_RE = re.compile(r"\[\[([^\]|]*?)(?:\\?\|([^\]]*))?\]\]")
 # 上标数字须在 NFKC **之前**去掉：NFKC 会把 `¹` 归一成普通 `1`，之后就分不出是脚注还是正文数字了。
 _SUPERSCRIPT_RE = re.compile(r"[⁰¹²³⁴⁵⁶⁷⁸⁹]+")
 _FOOTNOTE_RE = re.compile(r"\[\d{1,3}\]")
@@ -217,7 +219,7 @@ def coverage(segs: list[str], text: str) -> float:
 
 
 # ---------- §4 引用标记 ----------
-_NAMED_RE = re.compile(r"\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]\s*[:：](\d+)")
+_NAMED_RE = re.compile(r"\[\[([^\]|#]+?)\\?(?:#[^\]|]*?)?(?:\\?\|[^\]]*)?\]\]\s*[:：](\d+)")
 # 扩展名不分大小写：ingest 按 `suffix.lower()` 收 `.MD`，这里只认小写会把它的引用当成不存在。
 _RAW_CITE_RE = re.compile(r"`(raw/[^`]+?\.(?i:md))`\s*[:：](\d+)")
 # 冒号前紧挨 `”`、`）`、`)` 的不算裸行号：「”：2024 年起」「（二）：1.」是正文，不是出处。
@@ -393,7 +395,7 @@ def source_owner_of(wiki: Path, idx: dict[str, str], target: str) -> str | None:
     限定写法 `[[sources/x]]`、`[[wiki/sources/x.md]]` 同样直取：只走 `resolve_owner` 会按末段取同名页里
     排序最前的 concepts/x，把明确写了 sources/ 的出处判成 source_unreadable。其他目录前缀不直取。
     """
-    name = target.split("|", 1)[0].split("#", 1)[0].strip().replace("\\", "/")
+    name = split_wikilink(target)[0].split("#", 1)[0].strip().replace("\\", "/")
     if name.lower().endswith(".md"):
         name = name[:-3]
     head, _, name = name.removeprefix("wiki/").rpartition("/")
@@ -764,8 +766,10 @@ def quotes_entrypoint(
             if name is None:
                 raise GuanlanError(f"页面名不合法：{page!r}")
             page = name
+        # `--json` 恒带 misattributed 条目：summary.kinds 里计了数，findings 里却查不到页名行号，就无从定位
+        # （实测 `kinds.misattributed: 2`、findings 只有 altered + unsupported）。它们 strict 恒假，不影响 ok。
         report = run_quotes(root, page=page, min_len=min_len, include_corner=include_corner,
-                            show_misattributed=show_misattributed, strict=strict)
+                            show_misattributed=show_misattributed or json_output, strict=strict)
     except GuanlanError as exc:
         print(exc, file=sys.stderr)
         return exc.exit_code
@@ -782,7 +786,8 @@ def add_quotes_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("--no-corner", dest="include_corner", action="store_false", help="不收「」内文字（默认收）")
     # 旧开关：「」已默认收，保留为无操作，免得既有脚本报错。
     p.add_argument("--include-corner", dest="include_corner", action="store_true", help=argparse.SUPPRESS)
-    p.add_argument("--show-misattributed", action="store_true", help="逐条列出措辞属实、出处未能核实的引语")
+    p.add_argument("--show-misattributed", action="store_true",
+                   help="逐条列出措辞属实、出处未能核实的引语（--json 恒列出）")
 
 
 def main(argv: list[str] | None = None) -> int:

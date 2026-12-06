@@ -31,6 +31,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 from .errors import EXIT_USAGE, GuanlanError
+from .check import CONFLICT_MALFORMED
 from .gate import check_baseline, snapshot_raw
 from .rawio import atomic_write_bytes, sha256_file
 
@@ -509,7 +510,8 @@ def rollback(root: Path, pre: Preimage, trash_dir: Path, *, meta: dict | None = 
     result.raw_changes = sorted(k for k in keys if now_raw.get(k) != pre.raw.get(k))
     result.raw_ok = not result.raw_changes
     after = check_baseline(root)
-    result.new_violations = sorted(after - pre.baseline)
+    # 基线里另含 check 的非阻断警告（`conflicts.malformed`）：它不算回滚失败；旧版前像的基线也没有它
+    result.new_violations = sorted(v for v in after - pre.baseline if v[1] != CONFLICT_MALFORMED)
     result.check_ok = not result.new_violations
     return result
 

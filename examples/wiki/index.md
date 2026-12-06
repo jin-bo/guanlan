@@ -8,10 +8,6 @@
 
 - [总览](overview.md) — 跨资料的活体综述
 
-## Sources
-
-<!-- ingest 自动追加：- [<标题>](sources/<slug>.md) — <一句话> -->
-
 ## Entities
 
 <!-- ingest 自动追加：- [<名称>](entities/<Name>.md) — <一句话> -->
@@ -23,3 +19,7 @@
 ## Syntheses
 
 <!-- query --backfill 自动追加：- [<标题>](syntheses/<slug>.md) — <一句话> -->
+
+## Sources
+
+<!-- ingest 自动追加：- [<标题>](sources/<slug>.md) — <一句话> -->

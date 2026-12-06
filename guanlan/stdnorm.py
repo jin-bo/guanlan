@@ -928,6 +928,62 @@ def drop_empty_pages(lines: list[str]) -> tuple[list[str], int]:
     return (_drop(lines, drop) if drop else list(lines)), len(drop)
 
 
+_CELL_ROW_RE = re.compile(r"^\s*\|([^|]+)\|\s*$")
+_CELL_SEP_RE = re.compile(r"^\s*\|\s*:?-{3,}:?\s*\|\s*$")
+_TABLE_ROW_RE = re.compile(r"^\s*\|")
+_CELL_WATERMARK_MAX = 40  # 水印单元格去空白后的字数上限
+
+
+def _strip_cell_watermarks(lines: list[str], ops: list[tuple[str, str]]) -> list[str]:
+    """删跨页重复的**单格表**水印：`| 某局 专用 |` + `| --- |`，且它是所在页唯一的内容。
+
+    扫描件的页面水印被 MinerU 认成只有一个格的表格，独占一页（实测一库约 2,000 处，同一句话逐页重复）。
+    只删「独占一页」且同一文字在 ≥2 页上都这样出现的：与正文同页的单格表可能是解析器认成表格的重复表注
+    （「单位为毫米」）或框注，不动；只出现一次的不动；没有分页锚点（判断不了是否独占一页）时不动。代码块里的不算。
+    删后变空的页由 `drop_empty_pages` 去锚点。
+    """
+    fenced = _fenced(lines)
+    spans = _page_spans(lines)
+
+    if not spans:
+        return lines
+
+    def page_of(i: int) -> int:
+        for n, (lo, hi) in enumerate(spans):
+            if lo <= i < hi:
+                return n
+        return -1
+
+    def alone(i: int) -> bool:
+        """第 i、i+1 两行之外，所在页（锚点之后）全是空行。"""
+        n = page_of(i)
+        if n < 0:
+            return False
+        lo, hi = spans[n]
+        return all(not lines[k].strip() for k in range(lo + 1, hi) if k not in (i, i + 1))
+
+    found: dict[str, list[int]] = {}
+    for i in range(len(lines) - 1):
+        if i in fenced or i + 1 in fenced:
+            continue
+        m = _CELL_ROW_RE.match(lines[i])
+        if not m or not _CELL_SEP_RE.match(lines[i + 1]):
+            continue
+        if (i > 0 and _TABLE_ROW_RE.match(lines[i - 1])) or (i + 2 < len(lines) and _TABLE_ROW_RE.match(lines[i + 2])):
+            continue  # 多行表格的一部分
+        text = re.sub(r"\s+", " ", m.group(1)).strip()
+        if text and len(re.sub(r"\s+", "", text)) <= _CELL_WATERMARK_MAX and alone(i):
+            found.setdefault(text, []).append(i)
+    drop: set[int] = set()
+    for text, idxs in found.items():
+        if len({page_of(i) for i in idxs}) < 2:
+            continue
+        for i in idxs:
+            drop.update((i, i + 1))
+        ops.append(("std_cell_watermark", f"{len(idxs)} 处：{text}"))
+    return _drop(lines, drop)
+
+
 def preprocess(lines: list[str], info: StandardInfo | None = None) -> tuple[list[str], list[tuple[str, str]]]:
     """§2.2 / §2.4 / §2.5 的行级预处理（P4.30.1），连同 P4.30.2 的封面、版权页、固定要素空格。
     `info` 给出时才删封面（要用它核对哪些行已写进 frontmatter）。返回 (新行, [(操作种类, 文本)])。"""
@@ -937,6 +993,7 @@ def preprocess(lines: list[str], info: StandardInfo | None = None) -> tuple[list
         lines = _strip_cover(lines, info, ops)
         lines = _strip_code_headers(lines, info, ops)
     lines = _strip_imprint(lines, ops, info.name if info is not None else "")
+    lines = _strip_cell_watermarks(lines, ops)
     lines = _respace_fixed(lines, ops)  # 在编号修正之前：「附 录 A」先合成「附录A」，「A. 1」才有旁证
     lines = _fix_ocr_numbers(lines, ops)
     lines = _merge_appendices(lines, ops)

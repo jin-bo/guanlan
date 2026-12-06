@@ -54,8 +54,10 @@ last_updated: YYYY-MM-DD
 - 页面引用默认写裸 `[[stem]]`：不写路径前缀和 `.md` 后缀，例如 `[[attention-is-all-you-need]]`。不要写 `wiki/sources/attention-is-all-you-need.md`，也不要把引用放进反引号。
 - 从 `index.md` 的目录行或 `[标题](dir/stem.md)` 取材时，必须改写成裸 `[[stem]]`，不要照抄 markdown 相对链接。
 - 解析器也接受 `[[target|别名]]`、`[[target#锚点]]`、带路径或 `.md` 后缀的写法。这些只为兼容，不是首选写法。
+- **表格里带别名的链接写 `[[target\|别名]]`**：表格把未转义的 `|` 当列分隔，`[[target|别名]]` 会把单元格拆成两列。转义的 `\|` 解析器照常认作别名分隔符。
 - **标准号不要直接写进 `[[ ]]`**：「/」会被当成路径分隔，`[[GA/T 122]]` 解析成「t 122」，永远断链。
   - 库里有这份标准：链它的 source 页，写 `[[<source 页名>|GA/T 122—2021]]`。
+  - 不带「/」的写法（`GA-T 122`、`GA 3001`、`GB 7001`）同样只写在别名里，目标用 source 页名。
   - 库里没有：写纯文字「GA/T 122—2021」，不建页。
   - 旧版已被代替、库里只有新版：写「GA/T 756—2008（已被 [[<新版 source 页名>|GA/T 756—2021]] 代替）」。不要把旧版编号放进新版的 `aliases`，否则两个版本会被当成同一份。
 - **代码里的 `[[X]]` 不算引用**：围栏代码块与行内 code 里的 `[[X]]` 不进断链校验、不进图谱、不进 heal，Web 上也不成链。例外：整段恰好是一条引用的行内 code（`` `[[Foo]]` ``）仍算引用。
@@ -126,9 +128,6 @@ heal 的实体与概念分类、A/B/C 三选一、写入范围，见 [`heal.md`]
 ## Overview
 - [总览](overview.md) — 跨资料的活体综述
 
-## Sources
-- [<标题>](sources/<slug>.md) — <一句话>
-
 ## Entities
 - [<名称>](entities/<Name>.md) — <一句话>
 
@@ -137,7 +136,12 @@ heal 的实体与概念分类、A/B/C 三选一、写入范围，见 [`heal.md`]
 
 ## Syntheses
 - [<标题>](syntheses/<slug>.md) — <一句话>
+
+## Sources
+- [<标题>](sources/<slug>.md) — <一句话>
 ```
+
+（较早建的库 Sources 在前；分区顺序不影响登记，`guanlan reindex --sort` 可按上面的顺序重排。）
 
 Overview 分区只链到 `overview.md`，不复制它的正文。每次 ingest 在对应分区追加或修订一行。
 

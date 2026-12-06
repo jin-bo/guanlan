@@ -17,6 +17,7 @@ from .check import check_entrypoint
 from .convert import _BACKENDS as _CONVERT_BACKENDS
 from .convert import convert_entrypoint
 from .errors import EXIT_OK, EXIT_USAGE, GuanlanError
+from .gc import gc_entrypoint
 from .graph import graph_entrypoint
 from .heal import DEFAULT_LIMIT, heal_entrypoint, positive_int
 from .health import health_entrypoint
@@ -27,7 +28,9 @@ from .lint import MISSING_ENTITY_MIN_REFS, lint_entrypoint
 from .query import run_query
 from .quotes import add_quotes_arguments, quotes_entrypoint
 from .rawfix import rawfix_entrypoint
+from .reindex import SORT_HELP as REINDEX_SORT_HELP
 from .reindex import reindex_entrypoint
+from .stdlink import ALL_STD_HELP as STDLINK_ALL_STD_HELP
 from .stdlink import relink_entrypoint
 from .remove import remove_entrypoint
 from .trash import add_trash_arguments, trash_entrypoint
@@ -125,17 +128,21 @@ def _cmd_audit(args: argparse.Namespace) -> int:
 
 def _cmd_reindex(args: argparse.Namespace) -> int:
     return reindex_entrypoint(
-        args.dir, prune=args.prune, dry_run=args.dry_run, json_output=args.json
+        args.dir, prune=args.prune, dry_run=args.dry_run, json_output=args.json, sort=args.sort
     )
 
 
 def _cmd_repair(args: argparse.Namespace) -> int:
     # argparse 已保证 repair_action 必填且合法。
     if args.repair_action == "links":
-        return relink_entrypoint(args.dir, yes=args.yes, json_output=args.json)
+        return relink_entrypoint(args.dir, yes=args.yes, json_output=args.json, all_std=args.all_std)
     return rawfix_entrypoint(
         args.dir, src=args.src, yes=args.yes, json_output=args.json, accept_quotes=args.accept_quotes
     )
+
+
+def _cmd_gc(args: argparse.Namespace) -> int:
+    return gc_entrypoint(args.dir, yes=args.yes, json_output=args.json)
 
 
 def _cmd_remove(args: argparse.Namespace) -> int:
@@ -544,6 +551,7 @@ def _add_reindex_parser(sub, dir_parent) -> None:
     p.add_argument(
         "--prune", action="store_true", help="额外删除 index 里指向不存在文件的悬空行（index_dangling）"
     )
+    p.add_argument("--sort", action="store_true", help=REINDEX_SORT_HELP)
     p.add_argument("--json", action="store_true", help="输出 JSON 契约")
     p.set_defaults(func=_cmd_reindex)
 
@@ -561,6 +569,7 @@ def _add_repair_parser(sub, dir_parent) -> None:
     links = rs.add_parser("links", help="修含「/」的标准号断链：库内有的改链 source 页，没有的改纯文字")
     links.add_argument("--yes", action="store_true", help="确认写盘（不带则只预览、零写盘）")
     links.add_argument("--json", action="store_true", help="输出 JSON 契约")
+    links.add_argument("--all-std", action="store_true", help=STDLINK_ALL_STD_HELP)
     raw = rs.add_parser(
         "raw",
         help="换入重新整理过的 raw：改写 wiki 引文行号、重写未漂移页的 raw_digest，写后核对",
@@ -573,6 +582,19 @@ def _add_repair_parser(sub, dir_parent) -> None:
     )
     raw.add_argument("--json", action="store_true", help="输出 JSON 契约")
     p.set_defaults(func=_cmd_repair)
+
+
+def _add_gc_parser(sub, dir_parent) -> None:
+    # gc：回收 workspace/ 里已完成入库任务的准备产物与快速收录残留候选（零 LLM）。默认预览、--yes 才删；
+    # 不碰 uploads/（原件）与未完成任务的产物。
+    p = sub.add_parser(
+        "gc",
+        parents=[dir_parent],
+        help="回收 workspace/ 中间产物：已完成入库任务的 parsed/ 准备产物、flash/ 残留候选（零 LLM，默认预览、--yes 才删）",
+    )
+    p.add_argument("--yes", action="store_true", help="确认删除（不带则只预览、零写盘）")
+    p.add_argument("--json", action="store_true", help="输出 JSON 契约")
+    p.set_defaults(func=_cmd_gc)
 
 
 def _add_zip_parser(sub, dir_parent) -> None:
@@ -1046,6 +1068,7 @@ _SUBCOMMAND_BUILDERS = (
     _add_trash_parser,
     _add_search_parser,
     _add_zip_parser,
+    _add_gc_parser,
     _add_convert_parser,
     _add_import_parser,
     _add_web_parser,

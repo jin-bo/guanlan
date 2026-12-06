@@ -390,3 +390,93 @@ def test_split_lines_does_not_split_on_inline_control_chars(tmp_path: Path):
     assert lines == ["# 标题", "- [A](entities/A.md) 备注\x0b续行"]
     assert (eol, trailing) == ("\n", True)
     assert _join_lines(lines, eol, trailing) == text  # 往返逐字不变
+
+
+# ── --sort：分区按模板顺序、条目按自然序 ──────────────────────────────────
+
+
+def test_sort_reorders_sections_and_entries(tmp_path):
+    index = (
+        "# 索引\n\n## Overview\n\n- [总览](overview.md) — 综述\n\n"
+        "## Sources\n\n<!-- ingest 自动追加 -->\n"
+        "- [GA/T 7201 乙](sources/b.md) — x\n- [GA/T 122 甲](sources/a.md) — x\n- [GA/T 13 丙](sources/c.md) — x\n\n"
+        "## Entities\n\n- [乙机构](entities/y.md) — y\n- [甲机构](entities/x.md) — x\n\n"
+        "## 自定义\n\n说明文字\n\n## Concepts\n\n"
+    )
+    root = _kb(tmp_path, index)
+    for rel in ("sources/a.md", "sources/b.md", "sources/c.md", "entities/x.md", "entities/y.md"):
+        _page(root / "wiki", rel)
+    _page(root / "wiki", "concepts/新.md", title="新概念")
+    assert reindex_entrypoint(root, prune=False, dry_run=False, json_output=False, sort=True) == 0
+    assert _index(root) == (
+        "# 索引\n\n## Overview\n\n- [总览](overview.md) — 综述\n\n"
+        "## Entities\n\n- [乙机构](entities/y.md) — y\n- [甲机构](entities/x.md) — x\n\n"
+        "## Concepts\n- [新概念](concepts/新.md)\n\n"  # 空分区紧跟标题登记（_apply_additions 原行为）
+        "## Sources\n\n<!-- ingest 自动追加 -->\n"
+        "- [GA/T 13 丙](sources/c.md) — x\n- [GA/T 122 甲](sources/a.md) — x\n- [GA/T 7201 乙](sources/b.md) — x\n\n"
+        "## 自定义\n\n说明文字\n"
+    )
+    # 幂等
+    result, new_text = run_reindex(root / "wiki", sort=True)
+    assert new_text is None and not result.resorted
+
+
+def test_sort_keeps_non_entry_lines_as_separators(tmp_path):
+    """连续登记行各段分别排序；中间的小标题、注释原位不动。"""
+    index = "## Sources\n\n- [b](sources/b.md)\n- [a](sources/a.md)\n### 子类\n- [d](sources/d.md)\n- [c](sources/c.md)\n"
+    root = _kb(tmp_path, index)
+    for s in "abcd":
+        _page(root / "wiki", f"sources/{s}.md", title=s)
+    _, new_text = run_reindex(root / "wiki", sort=True)
+    assert new_text == "## Sources\n\n- [a](sources/a.md)\n- [b](sources/b.md)\n### 子类\n- [c](sources/c.md)\n- [d](sources/d.md)\n"
+
+
+def test_sort_does_not_move_sections_across_open_comment(tmp_path):
+    """分区标题落在未闭合的注释里：只排条目、不搬分区（搬动会把注释拆开）。"""
+    index = "## Sources\n\n- [b](sources/b.md)\n- [a](sources/a.md)\n<!-- 收起\n## Entities\n"
+    root = _kb(tmp_path, index)
+    for s in "ab":
+        _page(root / "wiki", f"sources/{s}.md", title=s)
+    _, new_text = run_reindex(root / "wiki", sort=True)
+    assert new_text == "## Sources\n\n- [a](sources/a.md)\n- [b](sources/b.md)\n<!-- 收起\n## Entities\n"
+
+
+def test_sort_json_and_default_unchanged(tmp_path, capsys):
+    root = _kb(tmp_path)
+    assert reindex_entrypoint(root, prune=False, dry_run=True, json_output=True) == 0
+    assert "sorted" not in json.loads(capsys.readouterr().out)
+    assert reindex_entrypoint(root, prune=False, dry_run=True, json_output=True, sort=True) == 0
+    assert json.loads(capsys.readouterr().out)["sorted"] is True  # 模板 Sources 在前 → 要搬
+    assert _index(root) == INDEX_TEMPLATE  # dry-run 不写
+
+
+def test_init_template_puts_sources_last():
+    text = (Path(__file__).resolve().parent.parent / "examples" / "wiki" / "index.md").read_text(encoding="utf-8")
+    heads = [ln[3:] for ln in text.splitlines() if ln.startswith("## ")]
+    assert heads == ["Overview", "Entities", "Concepts", "Syntheses", "Sources"]
+
+
+def test_sort_leaves_user_sections_and_preamble_order(tmp_path):
+    """自建分区（如按日期排的「最近更新」）与首个 `##` 之前的条目保持原顺序，只排五个认得的分区。"""
+    index = (
+        "- [z](sources/z.md)\n- [y](sources/y.md)\n\n"
+        "## 最近更新\n\n- [b](sources/b.md)\n- [a](sources/a.md)\n\n"
+        "## Sources\n\n- [d](sources/d.md)\n- [c](sources/c.md)\n"
+    )
+    root = _kb(tmp_path, index)
+    for s in "abcdyz":
+        _page(root / "wiki", f"sources/{s}.md", title=s)
+    _, new_text = run_reindex(root / "wiki", sort=True)
+    assert "- [z](sources/z.md)\n- [y](sources/y.md)" in new_text
+    assert "- [b](sources/b.md)\n- [a](sources/a.md)" in new_text
+    assert "- [c](sources/c.md)\n- [d](sources/d.md)" in new_text
+
+
+def test_sort_moves_continuation_lines_with_their_entry(tmp_path):
+    """条目后缩进的续行随条目一起搬，不留在原位挂到别的条目下面。"""
+    index = "## Entities\n\n- [b](entities/b.md) — y\n- [a](entities/a.md) — x\n  a 的续行\n"
+    root = _kb(tmp_path, index)
+    for s in "ab":
+        _page(root / "wiki", f"entities/{s}.md", title=s)
+    _, new_text = run_reindex(root / "wiki", sort=True)
+    assert "- [a](entities/a.md) — x\n  a 的续行\n- [b](entities/b.md) — y\n" in new_text
