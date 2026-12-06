@@ -30,6 +30,7 @@ from .lint import MISSING_ENTITY_MIN_REFS, missing_entities
 from .pages import link_resolution_index, link_stem, load_page_text, resolve_owner
 from .paths import require_kb_root
 from .runtime import AgentRunner
+from .variants import format_groups, variant_groups
 
 __all__ = [
     "HealWorkItem",
@@ -556,15 +557,18 @@ def heal_result_dict(result: HealResult, postponed: Sequence[HealWorkItem]) -> d
 def _print_preview(
     batch: list[HealWorkItem], postponed: list[HealWorkItem], *, json_output: bool
 ) -> None:
+    # 疑似同义 / 变体组（零 LLM 提示，不改 worklist）：本批与推迟项一起聚，物化前先统一写法。
+    groups = variant_groups((w.target, w.ref_count) for w in [*batch, *postponed])
     if json_output:
-        print(
-            _dumps(
-                {
-                    "worklist": [_item_dict(w) for w in batch],
-                    "postponed": [_item_dict(w) for w in postponed],
-                }
-            )
-        )
+        payload: dict = {
+            "worklist": [_item_dict(w) for w in batch],
+            "postponed": [_item_dict(w) for w in postponed],
+        }
+        if groups:  # 只在非空时带，无变体时 JSON 与原先逐字节相同
+            payload["variant_groups"] = [
+                [{"target": t, "ref_count": c} for t, c in g.members] for g in groups
+            ]
+        print(_dumps(payload))
         return
     if not batch and not postponed:
         print("✓ 无可物化的缺失实体（图已充分连通或均低于阈值）。")
@@ -576,6 +580,13 @@ def _print_preview(
         print(f"  另有 {len(postponed)} 个因 --limit 本次推迟（重跑续补）：")
         for w in postponed:
             print(f"    · {w.target}（{w.ref_count} 页引用）")
+    if groups:
+        print(
+            f"  ⚠ {len(groups)} 组疑似同一事物的不同写法（按字面判断，仅供参考）："
+            "物化前先把链接统一成一种写法，或物化后把其余写法加进该页 aliases，免得建出重复页："
+        )
+        for line in format_groups(groups):
+            print(line)
 
 
 def _print_human(final_text: str, result: HealResult, postponed: list[HealWorkItem]) -> None:

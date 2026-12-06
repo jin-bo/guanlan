@@ -26,6 +26,7 @@ from ..pages import (
     link_stem,
     load_page,
     resolve_owner,
+    split_wikilink,
     strip_html_comments,
 )
 
@@ -183,11 +184,19 @@ def _svg_block_html(svg_src: str) -> str:
     return '<pre><code class="language-svg">' + html_lib.escape(svg_src) + "</code></pre>"
 
 
+# python-markdown 的 escape 模式把 `\|` 换成 `STX<码点>ETX`（`markdown.util.STX`/`ETX`，「|」码点 124），
+# 再作为 inline stash 节点存起来、原文里只留 `STX klzzwxh:<id> ETX` 占位。只还原这一种：其余转义字符与 stash
+# 占位（反引号 code 等）原样留给后续 treeprocessor 还原，别名里的 `[[页|`代码`]]` 才能照常渲染成 <code>。
+_ESCAPED_PIPE = "\x02124\x03"
+_INLINE_PLACEHOLDER_RE = re.compile("\x02klzzwxh:(\\d+)\x03")
+
+
 def _wikilink_display(raw: str) -> str:
     """`[[target|alias]]` → alias；`[[target#anchor]]` → target（剥锚点）；其余取原文。"""
-    if "|" in raw:
-        return raw.split("|", 1)[1].strip()
-    return raw.split("#", 1)[0].strip()
+    target, alias = split_wikilink(raw)
+    if alias is not None:
+        return alias.strip()
+    return target.split("#", 1)[0].strip()
 
 
 # 解析键(stem | 别名, 小写) → 相对库根 posix 路径，供 `[[wikilink]]` 解析为站内导航目标。归口于
@@ -264,7 +273,7 @@ def _raw_ref_path(target: str) -> str | None:
     与非 `.md` 资产（`raw/images/x.png`）能被正确区分：前者补 `.md` 命中、后者两试皆空 → 不认领（评审修复
     旧的「无条件补 `.md`」把 `raw/report.pdf` 之类合法资产链接毁成断链 span）。
     """
-    head = target.split("|", 1)[0].split("#", 1)[0].strip().replace("\\", "/")
+    head = split_wikilink(target)[0].split("#", 1)[0].strip().replace("\\", "/")
     prefix, sep, rest = head.partition("/")
     if not sep or prefix.lower() != "raw" or not rest:
         return None
@@ -539,9 +548,17 @@ if _HAS_MARKDOWN:
 
         def handleMatch(self, m, data):  # noqa: N802 (markdown API 命名)
             # 注释里的 `[[…]]` 已由 `_StripCommentsPreprocessor` 在解析前抹掉，这里无需再设防。
-            tag, attrib, display = _resolve_wikilink(
-                m.group(1), self._stem_to_path, self._raw_index
-            )
+            # 表格行里的 `[[目标\|别名]]`：内置 escape 模式（优先级 180）先于本模式把 `\|` 换成了占位符
+            # （`STX124ETX`），只把它还原回 `\|` 再解析——否则目标与别名粘成一段（断链、显示带竖线）。
+            # 不调 `self.unescape`：那会把别名里反引号 code 等 stash 占位拍平成纯文本，丢掉格式。
+            stash = getattr(self.md.treeprocessors["inline"], "stashed_nodes", {})
+
+            def _pipe(e):
+                v = stash.get(e.group(1))
+                return "\\|" if v == _ESCAPED_PIPE else e.group(0)
+
+            raw = _INLINE_PLACEHOLDER_RE.sub(_pipe, m.group(1)).replace(_ESCAPED_PIPE, "\\|")
+            tag, attrib, display = _resolve_wikilink(raw, self._stem_to_path, self._raw_index)
             el = _etree.Element(tag, attrib)  # 命中→a[data-page|data-raw]（前端站内导航，无 href 跳转）
             # display 不包 AtomicString：让 `[[页|**别名**]]` 的内联格式（强调/code 等）照常渲染（评审修复
             # 旧的 AtomicString 把别名 markdown 渲成字面）。无嵌套之忧——裸 raw/ 路径串已改走跳过 `<a>` 子树的

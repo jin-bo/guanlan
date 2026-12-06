@@ -436,6 +436,22 @@ def test_show_misattributed_lists_entries_in_full_text_output(tmp_path, capsys):
     assert "wiki/concepts/c.md:" in out and "raw/a.md" in out
 
 
+def test_json_always_lists_misattributed(tmp_path, capsys):
+    """`--json` 的 summary.kinds 计了 misattributed，findings 里就得有对应条目（页名、行号可定位）。"""
+    raws = {"raw/a.md": RAW_A, "raw/b.md": "另一份原文与本句无关的内容写在这里。\n"}
+    pages = {
+        "sources/a.md": _src("raw/a.md"),
+        "sources/b.md": _src("raw/b.md"),
+        "concepts/c.md": _concept(f'讲话称"{Q_OK}"（[[b]]:1）。', ["b"]),
+    }
+    kb = _kb(tmp_path, raws, pages)
+    assert quotes_entrypoint(kb, json_output=True, strict=True) == 0  # 恒不计入 strict
+    data = json.loads(capsys.readouterr().out)
+    assert data["summary"]["kinds"]["misattributed"] == 1
+    mis = [f for f in data["findings"] if f["kind"] == "misattributed"]
+    assert len(mis) == 1 and mis[0]["page"] == "wiki/concepts/c.md" and mis[0]["line"] and not mis[0]["strict"]
+
+
 def test_strict_fails_when_raw_walk_incomplete_even_without_strict_findings(tmp_path, capsys):
     kb = _kb(tmp_path, {"raw/a.md": RAW_A}, {"sources/a.md": _src("raw/a.md", f'正文说"{Q_OK}"。')})
     (kb / "raw" / "gone.md").symlink_to(kb / "raw" / "missing-target.md")

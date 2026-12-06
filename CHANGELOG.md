@@ -12,6 +12,20 @@
 - **`quotes` 认标准 raw 的封面字段**（`guanlan/quotes.py`，`docs/P4.30.3-标准库维护.md` §3）：P4.30.2 把封面行写进 `standard:` / `title` 后从正文删掉，引英文名、发布机关的引语就判成不符。现在正文里找不到时，对带 `standard:` 的 raw 再在 `standard:` 下的单个值或 `title` 里找，命中计为通过，`--json` 的 `summary` 新增 `passed_frontmatter`。普通 raw 的 frontmatter 仍不参与；片段须落在同一个值里。某实际库全库：逐字通过 8877 → 8928，不符项减少 41 条，无新增。
 - **conventions 写明标准号链接写法**（`skills/guanlan-wiki/references/conventions.md` §wikilink）：标准号含「/」时写 `[[source 页名|GA/T 122—2021]]`，库外标准写纯文字；旧版被代替时写纯文字加链现行版，不把旧版编号放进新版 `aliases`。已安装的 skill 需 `guanlan install-skill --force`。
 
+- **`guanlan repair links --all-std`：也修不含「/」的标准号断链**（`guanlan/stdlink.py`，`docs/P4.30.3-标准库维护.md` §1.4）：某实际库修完 661 处含「/」的断链后，还有 3,825 处是模型为避开「/」写的 `[[GA-T 5001 …]]`、`[[GB-T 6001]]`，以及 `[[GA 3001]]`、`[[GB 7001]]` 这类本就不带「/」的代号。`--all-std` 按同一套规则处理：库内有的链 source 页，没有的去括号；短横写法与斜杠写法同键。识别 GA-T/GB-T 等短横写法、两字母代号（编号至少 3 位，`PM 2.5` 不算）、JJF/JJG、地方标准 DB、ISO/IEC。默认（不带 `--all-std`）行为不变。
+- **`repair links` 认 source 页对应 raw 的 `standard.code`**：title 没以标准号开头的 source 页（模型改写了标题），按 `raw_digest` 指向的 raw 封面字段仍能认出来。
+- **快速收录的摘要清洗与提示词收紧**（`guanlan/flash.py`，`docs/P5.6-快速收录.md` D18）：`index_summary` 里的 `[[目标|显示]]` 原先被中和方括号漏成「［［…|…］］」，现在先换成显示文字；超长摘要优先截在句读处。提示词要求摘要 100 字以内、不重复标题里的标准号、不写「推荐性行业标准」类套话；引号只用于逐字原文；`tags` 词表标签不写成 `[[ ]]`。资料是标准文件（frontmatter 有 `standard.code`）时，候选页 title 须以标准号开头，不符进自愈轮。
+- **`heal --dry-run` 列疑似同义 / 变体断链**（`guanlan/variants.py`，`docs/P3.2-缺失实体物化.md` §6）：某实际库 flash 后 heal 预览 806 个缺页，混着「示例部」vs「中华人民共和国示例部」、「…标准化技术委员会」vs「…标准化委员会」这类同一事物的不同写法，直接 heal 既费 token 又建出重复页。预览末尾现在按字面规则（去常见前缀、头尾包含、编辑距离，数字不同不连、常见上位词不连）列出疑似组，零 LLM、只提示；`--json` 有组时多一个 `variant_groups` 键。
+- **`check` 对冲突节格式错误给非阻断警告 `conflicts.malformed`**（`guanlan/check.py`、`guanlan/gate.py`）：某实际库 8 条冲突条目漏写「· 待核 ·」，`guanlan conflicts` 读不到也没人发现。现在 `check` 列出冲突节里不合约定格式的条目（与 `conflicts` 的 unrecognized 同一口径），不影响 `ok` 与退出码；`--json` 只在有警告时多一个 `warnings` 键。写门禁只报**本次新引入**的（基线按条目文本比、不按行号），有阻断违规触发自愈时搭便车进同一份修复清单，单独不触发自愈。
+- **`guanlan reindex --sort`；init 模板 Sources 分区移到最后**（`guanlan/reindex.py`，`docs/P3.4-索引回填.md` 决策P3.4-7）：大库 Sources 动辄近千行，实体/概念/综合被压在后面。`--sort` 把分区按 Overview/Entities/Concepts/Syntheses/Sources 排列，分区内连续的登记行按链接文字自然序排（数字按数值）；注释、小标题、说明文字原位不动。默认仍是追加不重排。新建库的 index 模板直接按这个顺序。
+- **`guanlan gc`：回收 `workspace/` 中间产物**（`guanlan/gc.py`）：某实际库建完后 `workspace/` 占 169 MB，是 `raw/` 与 `wiki/` 之和的 2 倍多。`gc` 删已完成（`done`）一键入库任务在 `parsed/` 里的准备产物（整理稿、原稿、目录、分卷、解析图）与 `flash/` 里快速收录失败留下的候选；默认预览、`--yes` 才删并取库级锁。不碰 `uploads/`（原件）、未完成/失败/放弃任务的产物、不属于任何任务的文件；有读不了的任务清单时不回收 `parsed/`。实测该库可回收 84 MB。
+- **一键入库整理补删标准文件的页尾孤立页码与单格表水印**（`guanlan/normalize.py`、`guanlan/stdnorm.py`，`docs/P4.30.2-标准文件去冗余.md` §2.10）：只有一页正文的标准、拆分件（页码大于 PDF 页序）凑不够跨页偏移证据，页码与前置页罗马页码留在 raw 里；扫描水印被认成单格表逐页重复。现在按页尾位置补删页码（罗马页码只认 I–IV），同一文字在 ≥2 页出现的单格表当水印删。回放 882 份原件：页码 1,275 处、水印 1,832 处。已入库的 raw 不会自动重整，需要时用 `repair raw` 换入。
+
+### 修复
+
+- **`quotes --json` 漏列 misattributed 条目**（`guanlan/quotes.py`）：`summary.kinds.misattributed` 计了数，`findings` 里却没有对应条目，无从定位。`--json` 现在恒列出（strict 恒假，不影响 `ok`）。
+- **表格里的 `[[目标\|别名]]` 不再断链**（`guanlan/pages.py` `split_wikilink`）：表格把未转义的 `|` 当列分隔，带别名的链接只能写 `\|`；解析器原先把 `\` 留在目标尾部（`GA-T 7201\`），于是不转义破表、转义断链。现在 check / graph / heal / Web / IM / quotes / conflicts 统一经 `split_wikilink` 认转义竖线；Web 渲染另把 markdown 转义占位符还原后再解析。`repair links` 在表格行里不再跳过，改写成 `[[页名\|显示]]`。conventions 写明表格里这样写。
+
 ## [0.1.44] - 2026-12-04
 
 ### 变更

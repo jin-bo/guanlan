@@ -15,6 +15,7 @@ import argparse
 import json
 import re
 import sys
+import unicodedata
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -54,6 +55,12 @@ _DIR_TO_SECTION = {
 # `## <标题>` ATX 二级标题（index.md 分区行）。
 _SECTION_RE = re.compile(r"^##\s+(.+?)\s*$")
 
+# `--sort` 的分区顺序（与 init 模板一致）：条目少、常要翻看的实体/概念/综合在前，动辄上千行的 Sources 殿后。
+SORTED_SECTION_ORDER = ("Overview", "Entities", "Concepts", "Syntheses", "Sources")
+# 登记行：列表项、以 markdown 链接开头。排序键取链接文字。
+_ENTRY_RE = re.compile(r"^[-*+]\s+\[([^\]\r\n]*)\]\(")
+_DIGITS_RE = re.compile(r"(\d+)")
+
 
 @dataclass(frozen=True)
 class ReindexEntry:
@@ -70,6 +77,7 @@ class ReindexResult:
     pages_checked: int
     added: list[ReindexEntry]
     pruned: list[str]  # 被 --prune 删除的整行原文（默认空）。
+    resorted: bool = False  # --sort 改变了条目或分区顺序
     # 注：是否有改动不另设字段，由 `run_reindex` 第二返回值 `new_text is None` 即唯一信号，免冗余。
 
 
@@ -227,7 +235,87 @@ def _prune_dangling(text: str, dangling: set[str]) -> tuple[list[str], list[str]
     return kept, removed
 
 
-def run_reindex(wiki: Path, *, prune: bool = False) -> tuple[ReindexResult, str | None]:
+def _natural_key(text: str) -> tuple:
+    """自然序：数字段按数值比（「GA/T 122」在「GA/T 7201」前、「第 2 部分」在「第 10 部分」前），其余 NFKC + casefold
+    后按码位比——中文按码位而不是拼音，只保证稳定、同前缀聚在一起。"""
+    parts = _DIGITS_RE.split(unicodedata.normalize("NFKC", text).casefold())
+    return tuple((0, int(p), "") if i % 2 else (1, 0, p) for i, p in enumerate(parts))
+
+
+def _sort_runs(lines: list[str], protected: set[int]) -> list[str]:
+    """每段**连续**登记行（连同其后缩进的续行）各自按链接文字自然序排；非登记行（空行、注释、小标题、说明）原位不动、当作分隔。"""
+    out = list(lines)
+    i = 0
+    while i < len(out):
+        if i in protected or not _ENTRY_RE.match(out[i]):
+            i += 1
+            continue
+        # 登记行连同其后缩进的续行 / 子项算一块整体搬动，免得续行留在原位、挂到别的条目下面
+        blocks: list[list[str]] = []
+        j = i
+        while j < len(out) and j not in protected and _ENTRY_RE.match(out[j]):
+            k = j + 1
+            while k < len(out) and k not in protected and out[k][:1] in (" ", "\t") and out[k].strip():
+                k += 1
+            blocks.append(out[j:k])
+            j = k
+        blocks.sort(key=lambda b: (_natural_key(_ENTRY_RE.match(b[0]).group(1)), b[0]))
+        out[i:j] = [ln for b in blocks for ln in b]
+        i = j
+    return out
+
+
+def _sort_index(lines: list[str]) -> list[str]:
+    """`--sort`：分区按 `SORTED_SECTION_ORDER` 重排，分区内连续登记行按自然序排。
+
+    只搬动认得的分区（`## Overview`…`## Sources`），放回它们中最早那个的位置；认不得的分区与首个 `## `
+    之前的内容原位不动。任何分区标题落在 HTML 注释里（含未闭合的 `<!--`）→ 只排条目、不搬分区：
+    搬动会把注释拆开。被注释沾到的行不参与排序（同 `--prune` 的宽松保护口径）。
+    """
+    protected = _comment_touched_lines(lines)
+    # 只排认得的分区里的条目：首个 `## ` 之前与认不得的分区（用户自定的顺序）不动
+    in_known = False
+    for i, ln in enumerate(lines):
+        m = _SECTION_RE.match(ln)
+        if m:
+            in_known = m.group(1) in SORTED_SECTION_ORDER
+        if not in_known:
+            protected.add(i)
+    lines = _sort_runs(lines, protected)
+    protected = _comment_touched_lines(lines)
+    heads = [i for i, ln in enumerate(lines) if _SECTION_RE.match(ln)]
+    if not heads or any(i in protected for i in heads):
+        return lines
+    blocks: list[tuple[str | None, list[str]]] = [(None, lines[: heads[0]])]
+    for k, h in enumerate(heads):
+        end = heads[k + 1] if k + 1 < len(heads) else len(lines)
+        title = _SECTION_RE.match(lines[h]).group(1)
+        blocks.append((title, lines[h:end]))
+    known = [b for b in blocks[1:] if b[0] in SORTED_SECTION_ORDER]
+    if len({b[0] for b in known}) != len(known):
+        return lines  # 同名分区出现两次：不猜哪个算数，只排条目
+    ordered = sorted(known, key=lambda b: SORTED_SECTION_ORDER.index(b[0]))
+    if [b[0] for b in ordered] == [b[0] for b in known]:
+        return lines
+    first = next(k for k, b in enumerate(blocks) if b[0] in SORTED_SECTION_ORDER)
+    rest = [b for b in blocks if b[0] not in SORTED_SECTION_ORDER]  # 含 preamble（首位）
+    new_blocks = rest[:first] + ordered + rest[first:]
+    out: list[str] = []
+    for k, (_title, body) in enumerate(new_blocks):
+        body = list(body)
+        while body and not body[-1].strip():
+            body.pop()
+        if not body:
+            continue
+        out.extend(body)
+        if k < len(new_blocks) - 1:
+            out.append("")
+    return out
+
+
+def run_reindex(
+    wiki: Path, *, prune: bool = False, sort: bool = False
+) -> tuple[ReindexResult, str | None]:
     """算并构造 index.md 回填后的新文本。**纯函数、不写盘**（写由 entrypoint 决定）。
 
     返回 `(result, new_text)`：无任何改动时 `new_text=None`（即"是否改动"的唯一信号）。
@@ -264,28 +352,46 @@ def run_reindex(wiki: Path, *, prune: bool = False) -> tuple[ReindexResult, str 
         added.append(ReindexEntry(path.relative_to(root).as_posix(), section, line))
 
     lines = _apply_additions(lines, by_section)
+    resorted = False
+    if sort:  # 3) 可选重排：在登记之后做，新登记的行一并归位
+        new_lines = _sort_index(lines)
+        resorted = new_lines != lines
+        lines = new_lines
     new_text = _join_lines(lines, eol, trailing)
 
-    result = ReindexResult(ok=True, pages_checked=len(pages), added=added, pruned=pruned)
+    result = ReindexResult(
+        ok=True, pages_checked=len(pages), added=added, pruned=pruned, resorted=resorted
+    )
     return result, (new_text if new_text != text else None)
 
 
-def format_result(result: ReindexResult, *, dry_run: bool, json_output: bool) -> str:
+def format_result(
+    result: ReindexResult, *, dry_run: bool, json_output: bool, sort: bool = False
+) -> str:
     """渲染回执：`--json` 走稳定契约；否则人类可读。"""
     if json_output:
-        return json.dumps(
-            {
-                "ok": result.ok,
-                "pages_checked": result.pages_checked,
-                "added": [asdict(e) for e in result.added],
-                "pruned": result.pruned,
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
+        payload = {
+            "ok": result.ok,
+            "pages_checked": result.pages_checked,
+            "added": [asdict(e) for e in result.added],
+            "pruned": result.pruned,
+        }
+        if sort:  # 只在 --sort 时带，否则与原契约逐字节相同
+            payload["sorted"] = result.resorted
+        return json.dumps(payload, ensure_ascii=False, indent=2)
 
+    sort_note = ""
+    if sort:
+        if result.resorted:
+            sort_note = "已" if not dry_run else "将"
+            sort_note += f"按自然序重排条目、分区按 {' / '.join(SORTED_SECTION_ORDER)} 排列。"
+        else:
+            sort_note = "条目与分区已是排序后的顺序。"
     if not result.added and not result.pruned:
-        return "✓ reindex：index 与磁盘已同步，无需登记。"
+        head = "✓ reindex：index 与磁盘已同步，无需登记。"
+        if sort and result.resorted:
+            head = f"· reindex{'（dry-run，未写盘）' if dry_run else ''}：index 与磁盘已同步，无需登记。"
+        return head + (sort_note and f"\n  {sort_note}")
 
     verb = "将登记" if dry_run else "登记"
     head = f"· reindex{'（dry-run，未写盘）' if dry_run else ''}：{verb} {len(result.added)} 页"
@@ -296,11 +402,13 @@ def format_result(result: ReindexResult, *, dry_run: bool, json_output: bool) ->
         lines.append(f"    + [{e.section}] {e.line}")
     for ln in result.pruned:
         lines.append(f"    - {ln}")
+    if sort_note:
+        lines.append(f"  {sort_note}")
     return "\n".join(lines)
 
 
 def reindex_entrypoint(
-    root_dir: str | Path, *, prune: bool, dry_run: bool, json_output: bool
+    root_dir: str | Path, *, prune: bool, dry_run: bool, json_output: bool, sort: bool = False
 ) -> int:
     """`guanlan reindex` 的单一落地：算 → （非 dry-run 则写）→ 渲染 → 退出码。"""
     try:
@@ -311,11 +419,16 @@ def reindex_entrypoint(
         return exc.exit_code
 
     wiki = root / "wiki"
-    result, new_text = run_reindex(wiki, prune=prune)
+    result, new_text = run_reindex(wiki, prune=prune, sort=sort)
     if not dry_run and new_text is not None:
         atomic_write_text(wiki / "index.md", new_text)
-    print(format_result(result, dry_run=dry_run, json_output=json_output))
+    print(format_result(result, dry_run=dry_run, json_output=json_output, sort=sort))
     return EXIT_OK
+
+
+SORT_HELP = (
+    "另把各分区连续的登记行按链接文字自然序重排（数字按数值），分区按 Overview/Entities/Concepts/Syntheses/Sources 排列"
+)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -327,10 +440,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("-C", "--dir", default=".", help="知识库根目录（默认当前目录）")
     parser.add_argument("--dry-run", action="store_true", help="只打印 worklist，不写盘")
     parser.add_argument("--prune", action="store_true", help="额外删除指向不存在文件的悬空行")
+    parser.add_argument("--sort", action="store_true", help=SORT_HELP)
     parser.add_argument("--json", action="store_true", help="输出 JSON 契约")
     args = parser.parse_args(argv)
     return reindex_entrypoint(
-        args.dir, prune=args.prune, dry_run=args.dry_run, json_output=args.json
+        args.dir, prune=args.prune, dry_run=args.dry_run, json_output=args.json, sort=args.sort
     )
 
 

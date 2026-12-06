@@ -14,12 +14,14 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import json
 import re
 import sys
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from .conflicts import malformed_entries
 from .errors import EXIT_CHECK_FAILED, EXIT_OK, GuanlanError
 from .pages import (
     VALID_TYPES,
@@ -32,6 +34,7 @@ from .pages import (
     load_page_text,
     page_stem_index,
     parse_frontmatter,
+    report_dict,
     report_json,
     resolve_owner,
     split_frontmatter,
@@ -41,7 +44,16 @@ from .stdlink import is_slash_std_link, slash_std_hint
 
 # Violation 自 P3 起单一定义在 pages.py（共享原语）；此处 re-export 保持 `from guanlan.check
 # import Violation` 与 gate.py 的 `from .check import Violation` 不变。
-__all__ = ["CheckResult", "Violation", "run_check", "format_report", "check_entrypoint", "main"]
+__all__ = [
+    "CONFLICT_MALFORMED",
+    "CheckResult",
+    "Violation",
+    "conflict_warnings",
+    "run_check",
+    "format_report",
+    "check_entrypoint",
+    "main",
+]
 
 # 合法页型集自 P3.10 起归口 pages.VALID_TYPES（check/health 共用、不分叉）；保留 `_VALID_TYPES`
 # 别名使本文件内既有引用零-behavior-change（决策P3.10-3 的机会性清理）。
@@ -49,11 +61,39 @@ _VALID_TYPES = VALID_TYPES
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
+# 非阻断警告：不影响 `ok` 与退出码，`check` 照常列出，写门禁只报本次新引入的（`gate.enforce`）。
+# `conflicts.malformed`：冲突节里不合约定格式的条目——`guanlan conflicts` 与 Web 体检读不到它们
+# （实测一库 8 条漏写「· 待核 ·」）。只警告不阻断：格式错不影响库的可用性，阻断会让既有库的 CI 整体变红。
+CONFLICT_MALFORMED = "conflicts.malformed"
+_CONFLICT_SNIPPET = 80
+
+
 @dataclass
 class CheckResult:
     ok: bool
     pages_checked: int
     violations: list[Violation]
+    warnings: list[Violation] = field(default_factory=list)
+
+
+def conflict_warnings(page: str, text: str) -> list[Violation]:
+    """一页冲突节里不合约定格式的条目 → `conflicts.malformed` 警告。
+
+    文案以「第 N 行：」开头，其余只由条目文本决定——写门禁比对基线时剥掉行号（`gate._vkey`），
+    页内上方增删内容不会让旧条目被当成本次新引入。
+    """
+    out = []
+    for line, entry in malformed_entries(text):
+        snippet = entry if len(entry) <= _CONFLICT_SNIPPET else entry[: _CONFLICT_SNIPPET - 1] + "…"
+        out.append(
+            Violation(
+                page,
+                CONFLICT_MALFORMED,
+                f"第 {line} 行：冲突条目不合约定格式（须以 `— open|resolved · 类型 · 备注` 结尾，"
+                f"类型为 时序变化/数据冲突/解释分歧/待核），guanlan conflicts 读不到：{snippet}",
+            )
+        )
+    return out
 
 
 def _check_frontmatter(page: str, meta: dict) -> list[Violation]:
@@ -241,6 +281,7 @@ def run_check(wiki: Path) -> CheckResult:
     # 省下的是二次**读盘+遍历**，容错档那次 libyaml 解析（廉价）仍保留以维持口径一致。
     parsed: list[tuple[str, str, dict | None, Violation | None]] = []
     loaded: list[tuple[Path, dict | None]] = []
+    warnings: list[Violation] = []
     for path in iter_pages(wiki):
         page = path.relative_to(root).as_posix()
         raw = path.read_bytes()
@@ -255,6 +296,7 @@ def run_check(wiki: Path) -> CheckResult:
             parsed.append((page, body, None, Violation(page, "page.not_utf8", detail)))
             loaded.append((path, load_page_text(text)[0]))
             continue
+        warnings.extend(conflict_warnings(page, text))
         block, body = split_frontmatter(text)
         meta, fatal = parse_frontmatter(block)  # 严格档：违规判定（坏块硬报，纯 Python loader）。
         parsed.append((page, body, meta, fatal))
@@ -286,24 +328,50 @@ def run_check(wiki: Path) -> CheckResult:
 
     violations.extend(_check_aliases_global(alias_owners, page_stems))
 
-    return CheckResult(ok=not violations, pages_checked=len(parsed), violations=violations)
+    # overview.md 是 config 页、不进上面的逐页校验，但 `guanlan conflicts` 扫它的冲突节：格式警告同一口径。
+    overview = wiki / "overview.md"
+    if overview.is_file():
+        try:
+            text = overview.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            text = None
+        if text is not None:
+            warnings.extend(conflict_warnings(overview.relative_to(root).as_posix(), text))
+
+    return CheckResult(
+        ok=not violations, pages_checked=len(parsed), violations=violations, warnings=warnings
+    )
 
 
 def format_report(result: CheckResult, *, json_output: bool) -> str:
     """渲染校验结果：`--json` 走稳定契约；否则人类可读逐行报告。"""
     if json_output:
-        return report_json(
+        if not result.warnings:  # 无警告时与原契约逐字节相同
+            return report_json(
+                ok=result.ok,
+                pages_checked=result.pages_checked,
+                items_key="violations",
+                items=result.violations,
+            )
+        payload = report_dict(
             ok=result.ok,
             pages_checked=result.pages_checked,
             items_key="violations",
             items=result.violations,
         )
+        payload["warnings"] = [asdict(w) for w in result.warnings]
+        return json.dumps(payload, ensure_ascii=False, indent=2)
 
     if result.ok:
-        return f"✓ check 通过：{result.pages_checked} 页，无违规。"
-    lines = [f"✗ check 失败：{result.pages_checked} 页，{len(result.violations)} 条违规："]
+        lines = [f"✓ check 通过：{result.pages_checked} 页，无违规。"]
+    else:
+        lines = [f"✗ check 失败：{result.pages_checked} 页，{len(result.violations)} 条违规："]
     for v in result.violations:
         lines.append(f"    [{v.kind}] {v.page}: {v.detail}")
+    if result.warnings:
+        lines.append(f"  ⚠ 另有 {len(result.warnings)} 条警告（不影响通过）：")
+        for v in result.warnings:
+            lines.append(f"    [{v.kind}] {v.page}: {v.detail}")
     return "\n".join(lines)
 
 

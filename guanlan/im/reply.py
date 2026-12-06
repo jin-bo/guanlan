@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import re
 
-from ..pages import WIKILINK_RE, link_scan_text, link_stem
+from ..pages import WIKILINK_RE, link_scan_text, link_stem, split_wikilink
 
 # 围栏块识别：mermaid（P4.13）/ KaTeX（P4.14）/ flint（P4.20）在 IM 里都无渲染器，沿用那三个
 # 半阶段一致的**降级契约：保留源码，绝不静默丢弃**（§6.5）。
@@ -164,7 +164,7 @@ def extract_wikilinks(text: str) -> list[str]:
     for match in WIKILINK_RE.finditer(link_scan_text(text)):
         raw = match.group(1)
         key = link_stem(raw)
-        name = raw.split("|", 1)[0].split("#", 1)[0].strip()
+        name = split_wikilink(raw)[0].split("#", 1)[0].strip()
         if not key or not name or key in seen:
             continue
         seen.add(key)

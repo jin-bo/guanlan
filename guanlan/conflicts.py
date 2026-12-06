@@ -39,7 +39,8 @@ _ITEM = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])\s+")
 _TAIL = re.compile(r"—\s*`?(open|resolved)`?(?:\s*·\s*(.*))?$", re.S)
 # 双边分隔：约定写法是 `<A>（[[a]]）↔ <B>`——↔ 紧跟在 A 的出处括号后。正文里的「文档↔程序」这类用词不算。
 _BILATERAL = re.compile(r"[）)]\s*↔\s*")
-_LINK = re.compile(r"\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]")
+# 目标段不吃表格转义 `[[目标\|别名]]` 里紧贴分隔符的 `\`（见 `pages.split_wikilink`）。
+_LINK = re.compile(r"\[\[([^\]|#]+?)\\?(?:#[^\]|]*?)?(?:\\?\|[^\]]*)?\]\]")
 _SKIP_PAGES = frozenset({"index.md", "log.md"})
 TOP_UNRECOGNIZED_PAGES = 10
 
@@ -172,6 +173,16 @@ def scan(root: Path) -> ConflictReport:
         if seen_section:
             rep.pages_with_section += 1
     return rep
+
+
+def malformed_entries(text: str) -> list[tuple[int, str]]:
+    """一页全文里冲突节中不合约定格式的条目：`[(首行行号, 条目文本)]`。供 `check` 的非阻断警告用，与
+    `scan` 的 `unrecognized` 同一口径（同一个 `_section_items` + `parse_entry`）。"""
+    return [
+        item
+        for item in _section_items(text.split("\n"))
+        if item is not None and parse_entry(item[1]) is None
+    ]
 
 
 def bilateral_open(rep: ConflictReport) -> list[Entry]:

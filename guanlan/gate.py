@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import stat
 import sys
 import time
@@ -21,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO
 
-from .check import SOURCES_HINT_RE, Violation, run_check
+from .check import CONFLICT_MALFORMED, SOURCES_HINT_RE, Violation, run_check
 from .errors import (
     EXIT_AGENT_ERROR,
     EXIT_CHECK_FAILED,
@@ -51,6 +52,8 @@ SHRINK_FLOOR = 200  # 字符
 # （否则会逼 agent 提前建桩页或删链接，反而破坏自然增长）。其余 kind 仍阻断。
 # 注：独立 `guanlan check` 仍把断链当违规全量报告（按需审计用），与写门禁的执行策略分工不同。
 _WARNING_KINDS = frozenset({"wikilink.broken"})
+# `conflicts.malformed` 文案开头的行号（`check.conflict_warnings`），`_vkey` 剥掉。
+_LINE_PREFIX_RE = re.compile(r"^第 \d+ 行：")
 
 # 自愈轮的薄 prompt：只修门禁列出的**阻断性**违规（frontmatter/sources），不碰断链、不新增内容、不动 raw/。
 REPAIR_PROMPT = (
@@ -64,6 +67,8 @@ REPAIR_PROMPT = (
     "若门禁指出某**既有页丢失了原有 `sources` slug**（`sources.dropped`），"
     "请把该 slug **并回**（union 并集、不是覆盖）该页 frontmatter `sources`——ingest 只增不减来源；"
     "若你本次确实重写了该页，把旧来源补齐即可，不要动正文。"
+    "`conflicts.malformed` 是冲突节里格式不对的条目：按 conventions〈冲突与待核标记〉的固定格式改写该条，"
+    "状态后用 ` · ` 接类型与备注（单边写 `— open · 待核 · <缺口>`），不改条目内容。"
     "**不要运行 shell 命令或 `guanlan check`；读写文件只用内置文件工具。** "
     "修完用一句话说明改了什么。"
 )
@@ -85,6 +90,8 @@ def _vkey(v: Violation) -> tuple[str, str, str]:
     detail = v.detail
     if v.kind == "sources.unresolved":
         detail = SOURCES_HINT_RE.sub("", detail)
+    elif v.kind == CONFLICT_MALFORMED:
+        detail = _LINE_PREFIX_RE.sub("", detail)  # 行号随页内上方增删而变，不算身份
     return (v.page, v.kind, detail)
 
 
@@ -98,10 +105,13 @@ def partition_violations(
 
 
 def check_baseline(root: Path) -> frozenset[tuple[str, str, str]]:
-    """写操作**前**的阻断性违规基线（身份键集合）。增量门禁只追究不在此集合里的新违规。"""
+    """写操作**前**的违规基线（身份键集合）。增量门禁只追究不在此集合里的新违规。
+
+    含阻断性违规与 `check` 的非阻断警告（`conflicts.malformed`）：后者只用来让写后只报**本次新引入**的
+    警告，不参与阻断判定（`enforce` 只拿阻断性违规比基线）。"""
     result = run_check(Path(root) / "wiki")
     blocking, _ = partition_violations(result.violations)
-    return frozenset(_vkey(v) for v in blocking)
+    return frozenset(_vkey(v) for v in [*blocking, *result.warnings])
 
 
 @dataclass(frozen=True)
@@ -386,6 +396,8 @@ def enforce(
         return GateResult.raw_mutated(raw_changes)
     check = run_check(Path(root) / "wiki")
     blocking, warnings = partition_violations(check.violations)
+    # check 的非阻断警告（冲突条目格式）只报本次新引入的：历史欠债每次 ingest 都列一遍只是噪音。
+    warnings = warnings + [w for w in check.warnings if _vkey(w) not in baseline]
     if page_before is not None:  # P2.1：源不回退（阻断）+ 正文骤缩（警告）
         dropped, shrank = _check_source_regression(page_before, snapshot_page_meta(root))
         blocking = blocking + dropped
@@ -533,8 +545,10 @@ def run_guarded_write_result(
             f"↻ 门禁未过（{len(gate.violations)} 条新阻断性违规），自动修复第 {attempt}/{max_repair} 轮…",
             file=sys.stderr,
         )
+        # 本次新写错格式的冲突条目搭自愈轮的便车一起修（单独不触发自愈：它不阻断）。
+        conflict_fixes = [w for w in gate.warnings if w.kind == CONFLICT_MALFORMED]
         last_result = run_agent_task(
-            REPAIR_PROMPT.format(violations=_render_violations(gate.violations)),
+            REPAIR_PROMPT.format(violations=_render_violations([*gate.violations, *conflict_fixes])),
             working_directory=root,
             permission_mode="workspace-write",
             model=model,
@@ -706,6 +720,7 @@ def _report_warnings(warnings: list[Violation], *, file: IO[str]) -> None:
     """把非阻断告警**按 kind 分别**汇成一行（断链 / 正文骤缩并列，决策P2.1-3）。"""
     dangling = [w for w in warnings if w.kind == "wikilink.broken"]
     shrank = [w for w in warnings if w.kind == "body.shrank"]
+    malformed = [w for w in warnings if w.kind == CONFLICT_MALFORMED]
     if dangling:
         pages = len({w.page for w in dangling})
         print(
@@ -720,3 +735,10 @@ def _report_warnings(warnings: list[Violation], *, file: IO[str]) -> None:
             "请自查是否误删旧论断（确属有意精简则忽略）。",
             file=file,
         )
+    if malformed:
+        print(
+            f"ℹ 本次新写入 {len(malformed)} 条冲突条目格式不合约定（警告非阻断，`guanlan conflicts` 读不到）：",
+            file=file,
+        )
+        for w in malformed:
+            print(f"    {w.page}: {w.detail}", file=file)

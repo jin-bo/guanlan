@@ -1041,3 +1041,86 @@ def test_toc_fixed_entry_respaced_when_leader_removed():
     """「参 考 文 献 ........ 9」去引导线时一并去字间空格，与正文标题「参考文献」一致。"""
     out, n = strip_toc_leaders(["目次", "- 1 范围....1", "- 参 考 文 献 ........ 9"])
     assert out[-1] == "- 参考文献" and n == 2
+
+
+# ── 页尾孤立页码与单格表水印（2026-12-05）──────────────────────────────
+
+
+def _footer_case(*bodies: str) -> tuple[list[str], dict]:
+    from guanlan.normalize import _classify, _paginate, _std_page_numbers
+
+    n = len(bodies)
+    lines = "\n\n".join(f"<!-- page {k} of {n} -->\n\n{b}" for k, b in enumerate(bodies, 1)).split("\n")
+    kinds = _classify(lines)
+    paged, _total = _paginate(lines, kinds)
+    delete: dict = {}
+    _std_page_numbers(lines, kinds, [p for p in paged if p.lines], n, delete)
+    return lines, delete
+
+
+def test_footer_page_number_single_body_page():
+    """全书唯一的阿拉伯页码「1」（只有一页正文的标准）：偏移凑不够两页，按页尾位置删；前置页罗马同删。"""
+    lines, delete = _footer_case("封面。", "前言正文。\n\nⅠ", "正文一段。\n\n1", "末页。")
+    assert sorted((op.page, op.text) for op in delete.values()) == [(2, "Ⅰ"), (3, "1")]
+
+
+def test_footer_page_number_split_part_increasing():
+    """拆分件：第 1 页印「27」，夹着无页码的空白页，偏移逐页不同；页尾数字随页序递增即删。"""
+    _lines, delete = _footer_case("正文一段。\n\n27", "图。", "正文二段。\n\n28", "正文三段。\n\n29")
+    assert sorted((op.page, op.text) for op in delete.values()) == [(1, "27"), (3, "28"), (4, "29")]
+
+
+def test_footer_number_not_at_page_end_kept():
+    """漏报反例：页中间、或页尾但不递增且大于页序的独立数字不当页码删（可能是正文数值）。"""
+    _lines, delete = _footer_case("正文。\n\n42\n\n正文续。", "结果为：\n\n85")
+    assert not delete
+
+
+def test_cell_watermark_repeated_across_pages_removed():
+    from guanlan.stdnorm import _strip_cell_watermarks
+
+    wm = "| 示例局 专用 |\n| --- |"
+    text = (
+        f"<!-- page 1 of 4 -->\n\n正文。\n\n<!-- page 2 of 4 -->\n\n{wm}\n\n"
+        f"<!-- page 3 of 4 -->\n\n{wm}\n\n<!-- page 4 of 4 -->\n\n结尾。"
+    )
+    ops: list = []
+    out = _strip_cell_watermarks(text.split("\n"), ops)
+    assert "专用" not in "\n".join(out) and ops == [("std_cell_watermark", "2 处：示例局 专用")]
+    assert "正文。" in out and "结尾。" in out
+
+
+def test_cell_table_once_or_multi_row_kept():
+    """漏报反例：只出现一次的单格表（正文框注）、多行表格里的单格行都不动。"""
+    from guanlan.stdnorm import _strip_cell_watermarks
+
+    once = "<!-- page 1 of 2 -->\n\n| 注意事项 |\n| --- |\n\n<!-- page 2 of 2 -->\n\n正文。"
+    multi = (
+        "<!-- page 1 of 2 -->\n\n| 名称 |\n| --- |\n| 甲 |\n\n"
+        "<!-- page 2 of 2 -->\n\n| 名称 |\n| --- |\n| 乙 |"
+    )
+    for text in (once, multi):
+        ops: list = []
+        assert _strip_cell_watermarks(text.split("\n"), ops) == text.split("\n") and not ops
+
+
+def test_footer_roman_limited_to_one_to_four():
+    """漏报反例：没有阿拉伯页码锚时，页尾单独的「V」「X」可能是量符号，不删；I–IV 照删。"""
+    _lines, delete = _footer_case("前言。\n\nIV", "正文，式中：\n\nV", "图注：\n\nX")
+    assert sorted((op.page, op.text) for op in delete.values()) == [(1, "IV")]
+
+
+def test_cell_table_sharing_page_with_content_kept():
+    """漏报反例：与正文同页的单格表（解析器认成表格的重复表注「单位为毫米」）即使逐页重复也不动；
+    没有分页锚点、判断不了是否独占一页时也不动。"""
+    from guanlan.stdnorm import _strip_cell_watermarks
+
+    cap = "| 单位为毫米 |\n| --- |"
+    text = (
+        f"<!-- page 1 of 2 -->\n\n{cap}\n\n表 1 尺寸。\n\n"
+        f"<!-- page 2 of 2 -->\n\n{cap}\n\n表 2 尺寸。"
+    )
+    no_anchor = f"{cap}\n\n正文。\n\n{cap}"
+    for t in (text, no_anchor):
+        ops: list = []
+        assert _strip_cell_watermarks(t.split("\n"), ops) == t.split("\n") and not ops

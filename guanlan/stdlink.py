@@ -10,7 +10,11 @@
   （`guanlan repair links`，默认预览、`--yes` 才写）。
 
 代号不靠固定词表，按形状认：两个大写字母（地方标准可带行政区划码）加 `/T` 或 `/Z`（GB/T、GA/T、SF/Z、
-DB11/T…），以及团体标准 `T/<社团代号>`。不含「/」的代号（GB、GA、JJF）不会按路径解析，不在本模块范围。
+DB11/T…），以及团体标准 `T/<社团代号>`。不含「/」的代号（GB、GA、JJF）不会按路径解析，默认不在本模块范围。
+
+`--all-std`（`plan_relink(all_std=True)`）把范围扩到**所有**标准号形状的断链：模型为避开「/」改写的短横写法
+（`[[GA-T 5001]]`、`[[GB-T 6001]]`）、强制性/无斜杠代号（`[[GA 3001]]`、`[[GB 7001]]`、`[[JJF 1059]]`）与
+`ISO` / `IEC` 国际标准（`parse_any_std_ref`）。同一套规则：库内有的链到 source 页，没有的去括号。
 """
 
 from __future__ import annotations
@@ -32,8 +36,10 @@ from .pages import (
     load_page,
     resolve_owner,
     split_frontmatter,
+    split_wikilink,
 )
 from .paths import require_kb_root
+from .provenance import RAW_DIGEST_KEY, admit_raw_path, parse_digest_value
 from .rawio import atomic_write_text, read_text_verbatim
 
 __all__ = [
@@ -42,6 +48,7 @@ __all__ = [
     "RelinkSkip",
     "RelinkPlan",
     "parse_std_ref",
+    "parse_any_std_ref",
     "is_slash_std_link",
     "slash_std_hint",
     "std_source_index",
@@ -83,11 +90,50 @@ def parse_std_ref(text: str) -> StdRef | None:
     return StdRef(m.group("code"), num, m.group("year"))
 
 
+# `--all-std` 的识别范围（`parse_any_std_ref`）。国内标准：代号 = 两个大写字母（可带行政区划码）或 JJF/JJG，
+# 后接可选的 `/T`、`/Z`（不带时只有地方标准 `DB<区划码>` 可带数字，且须空格隔开编号：`GB7001` 不能拆成
+# 「GB70 01」）——斜杠也可写成短横、全角「／」「－」（模型为避开「/」断链常写 `GA-T`）；团体标准
+# `T/<社团代号>`。**不带 /T、/Z 的代号要求编号整数部分至少 3 位**（GA 3001、GB 7001）：两个大写字母 + 一两位数
+# （`[[PM 2.5]]`、`[[PS 2]]`）太常见，不当标准号。
+_ANY_CN_STD_RE = re.compile(
+    r"^(?:(?P<code>(?:[A-Z]{2}(?:\d{2,4})?|JJ[FG])\s*[/\-]\s*[TZ]|T/[A-Z][A-Z0-9]*)"
+    r"|(?P<bare>DB\d{2,4}(?=\s)|[A-Z]{2}|JJ[FG])(?=\s*(?:JD\s*)?\d{3}))\s*"
+    r"(?P<num>(?:JD\s*)?\d+(?:\.\d+)*)"
+    r"(?:\s*[—–\-]{1,2}\s*(?P<year>\d{4}))?"
+    r"(?P<rest>(?:\s.*|[^\x00-\x7f].*)?)$"
+)
+# 国际标准：`ISO 27001`、`ISO/IEC 27001:2013`、`ISO/IEC TR 20000-2`、`IEC 62443-3-3`；年号跟在冒号后。
+_ISO_STD_RE = re.compile(
+    r"^(?P<code>(?:ISO|IEC)(?:\s*/\s*(?:IEC|IEEE))?(?:\s*/?\s*(?:TR|TS|PAS))?)\s*"
+    r"(?P<num>\d+(?:-\d+)*)(?::(?P<year>\d{4}))?"
+    r"(?P<rest>(?:\s.*|[^\x00-\x7f].*)?)$"
+)
+
+
+def parse_any_std_ref(text: str) -> StdRef | None:
+    """`--all-std` 用：文本开头是**任意形状**的标准号 → `StdRef`（代号归一：短横 → 「/」、去空白）；否则 None。
+
+    含「/」的写法与 `parse_std_ref` 结果相同（同一个 `key`），故两种写法链到同一张 source 页。
+    """
+    s = unicodedata.normalize("NFKC", text).strip()
+    m = _ANY_CN_STD_RE.match(s)
+    if m:
+        code = re.sub(r"\s*[/\-]\s*", "/", m.group("code") or m.group("bare"))
+        num = re.sub(r"^JD\s*", "JD", m.group("num"))
+        return StdRef(code, num, m.group("year"))
+    m = _ISO_STD_RE.match(s)
+    if m:
+        code = re.sub(r"\s*/\s*", "/", m.group("code"))
+        code = re.sub(r"(?<=[A-Z])/?\s*(TR|TS|PAS)$", r" \1", code)  # 「ISO/IEC/TR」「ISO/IEC TR」同键
+        return StdRef(code, m.group("num"), m.group("year"))
+    return None
+
+
 def _link_parts(raw: str) -> tuple[str, str, str | None]:
     """`[[raw]]` 拆成 (目标, `#锚点` 原文含 #, 显示别名或 None)。"""
-    target, bar, alias = raw.partition("|")
+    target, alias = split_wikilink(raw)
     target, hash_, anchor = target.partition("#")
-    return target.strip(), (hash_ + anchor if hash_ else ""), (alias if bar else None)
+    return target.strip(), (hash_ + anchor if hash_ else ""), alias
 
 
 def is_slash_std_link(raw: str) -> bool:
@@ -105,8 +151,32 @@ def slash_std_hint(raw: str, stem: str) -> str:
     )
 
 
+def _raw_standard_code(root: Path, meta: dict) -> str | None:
+    """source 页 `raw_digest` 指向的 raw 的 frontmatter `standard.code`（P4.30.1 §2.1 封面识别写入）；没有 → None。
+
+    title 没以标准号开头的 source 页（模型改写了标题）靠这一条仍能被认出来。只读 raw，读不了就当没有。
+    """
+    parsed = parse_digest_value(meta.get(RAW_DIGEST_KEY))
+    if parsed is None:
+        return None
+    raw_file = admit_raw_path(root, parsed[0])  # 越界 / 符号链接逃逸 → 当没有
+    if raw_file is None:
+        return None
+    try:
+        raw_meta, _ = load_page(raw_file)
+    except (OSError, UnicodeDecodeError):
+        return None
+    std = raw_meta.get("standard") if isinstance(raw_meta, dict) else None
+    code = std.get("code") if isinstance(std, dict) else None
+    return code if isinstance(code, str) else None
+
+
 def std_source_index(wiki: Path) -> dict[str, list[tuple[str | None, str]]]:
-    """`wiki/sources/` 里 title / aliases 以带「/」的标准号开头的页：「代号 编号」→ [(年号, 页名)]。"""
+    """`wiki/sources/` 里标准 source 页：「代号 编号」→ [(年号, 页名)]。
+
+    认三处：title / aliases **开头**的标准号（任意形状，`parse_any_std_ref`——含「/」的与 `parse_std_ref` 同键），
+    以及 `raw_digest` 指向的 raw 的 `standard.code`。
+    """
     out: dict[str, set[tuple[str | None, str]]] = {}
     sources = wiki / "sources"
     if not sources.is_dir():
@@ -121,8 +191,11 @@ def std_source_index(wiki: Path) -> dict[str, list[tuple[str | None, str]]]:
         aliases = meta.get("aliases")
         if isinstance(aliases, list):
             names.extend(a for a in aliases if isinstance(a, str))
+        code = _raw_standard_code(wiki.parent, meta)
+        if code:
+            names.append(code)
         for name in names:
-            ref = parse_std_ref(name)
+            ref = parse_any_std_ref(name)
             if ref is not None:
                 out.setdefault(ref.key, set()).add((ref.year, path.stem))
     return {k: sorted(v, key=lambda t: (t[0] or "", t[1])) for k, v in out.items()}
@@ -156,13 +229,15 @@ class RelinkPlan:
 
 
 def _decide(
-    raw: str, std_idx: dict[str, list[tuple[str | None, str]]]
+    raw: str, ref: StdRef, std_idx: dict[str, list[tuple[str | None, str]]], *, in_table: bool
 ) -> tuple[str, str | None, bool, str | None]:
-    """返回 (新文本, 目标页名或 None, 是否按最新年号, 跳过原因或 None)。"""
+    """返回 (新文本, 目标页名或 None, 是否按最新年号, 跳过原因或 None)。
+
+    `in_table`：链接在表格行里——别名分隔符写成 `\\|`（`pages.split_wikilink` 认这种写法），不然多出的
+    「|」会被渲染器当列分隔，把单元格拆成两列。
+    """
     target, anchor, alias = _link_parts(raw)
     display = alias if alias is not None else target
-    ref = parse_std_ref(target)
-    assert ref is not None
     cands = std_idx.get(ref.key, [])
     if ref.year:
         cands = [c for c in cands if c[0] == ref.year]
@@ -177,11 +252,16 @@ def _decide(
         names = "、".join(c[1] for c in cands)
         return "", None, False, f"库内同号同年有 {len(cands)} 页（{names}），请人工选定"
     stem = cands[0][1]
-    return f"[[{stem}{anchor}|{display}]]", stem, assumed, None
+    bar = "\\|" if in_table else "|"
+    return f"[[{stem}{anchor}{bar}{display}]]", stem, assumed, None
 
 
-def plan_relink(wiki: Path) -> RelinkPlan:
-    """只读：找出所有**当前断链**的含「/」链接，算出改法。不是标准号形状的列入 `skipped`。"""
+def plan_relink(wiki: Path, *, all_std: bool = False) -> RelinkPlan:
+    """只读：找出所有**当前断链**的含「/」链接，算出改法。不是标准号形状的列入 `skipped`。
+
+    `all_std`：另外处理**不含「/」**但整体是标准号形状的断链（`parse_any_std_ref`：`GA-T 5001`、`GA 3001`、
+    `ISO 27001`…）；不含「/」又不是标准号的断链与本命令无关，不列。
+    """
     root = wiki.parent
     idx = link_resolution_index(wiki)
     std_idx = std_source_index(wiki)
@@ -198,22 +278,26 @@ def plan_relink(wiki: Path) -> RelinkPlan:
         spans: list[tuple[int, int, str]] = []
         for m in WIKILINK_RE.finditer(scan):
             raw = body[m.start(1) : m.end(1)]
-            if "/" not in _link_parts(raw)[0] or resolve_owner(raw, idx) is not None:
+            target = _link_parts(raw)[0]
+            if resolve_owner(raw, idx) is not None:
+                continue
+            ref = parse_std_ref(target) if "/" in target else None
+            if ref is None and all_std:
+                ref = parse_any_std_ref(target)
+            if ref is None and "/" not in target:
                 continue
             start, end = offset + m.start(), offset + m.end()
             line = text.count("\n", 0, start) + 1
             old = text[start:end]
-            if not is_slash_std_link(raw):
+            if ref is None:
                 plan.skipped.append(RelinkSkip(rel, line, old, "不是标准号，未处理"))
                 continue
-            new, stem, assumed, why = _decide(raw, std_idx)
-            if stem and "|" not in raw:
-                # 改成 `[[页名|显示]]` 会多出一个「|」：表格行里它会把单元格拆成两列（渲染器不认 `[[…]]` 里的竖线）。
-                ls = text.rfind("\n", 0, start) + 1
-                le = text.find("\n", end)
-                row = text[ls : len(text) if le < 0 else le]
-                if "|" in WIKILINK_RE.sub("", row):  # 链接自带的别名竖线不算，剩下的竖线是表格分隔
-                    why = "在表格行里，改成 [[页名|显示]] 会拆列，请人工改"
+            # 表格行：链接自带的别名竖线不算，剩下的竖线是表格分隔。
+            ls = text.rfind("\n", 0, start) + 1
+            le = text.find("\n", end)
+            row = text[ls : len(text) if le < 0 else le]
+            in_table = "|" in WIKILINK_RE.sub("", row)
+            new, stem, assumed, why = _decide(raw, ref, std_idx, in_table=in_table)
             if why:
                 plan.skipped.append(RelinkSkip(rel, line, old, why))
                 continue
@@ -256,7 +340,7 @@ def _restore(root: Path, originals: dict[str, bytes]) -> None:
         atomic_write_bytes(root / rel, data)
 
 
-def format_plan(plan: RelinkPlan, *, applied: bool, json_output: bool) -> str:
+def format_plan(plan: RelinkPlan, *, applied: bool, json_output: bool, all_std: bool = False) -> str:
     if json_output:
         return json.dumps(
             {
@@ -269,7 +353,7 @@ def format_plan(plan: RelinkPlan, *, applied: bool, json_output: bool) -> str:
             indent=2,
         )
     if not plan.edits and not plan.skipped:
-        return "✓ repair links：没有含「/」的断链。"
+        return "✓ repair links：没有" + ("标准号形状" if all_std else "含「/」") + "的断链。"
     links = sum(1 for e in plan.edits if e.action == "link")
     plains = len(plan.edits) - links
     head = "· repair links" + ("" if applied else "（预览，未写盘；确认后加 --yes）")
@@ -285,18 +369,21 @@ def format_plan(plan: RelinkPlan, *, applied: bool, json_output: bool) -> str:
     return "\n".join(lines)
 
 
-def relink_entrypoint(root_dir: str | Path, *, yes: bool, json_output: bool) -> int:
+def relink_entrypoint(root_dir: str | Path, *, yes: bool, json_output: bool, all_std: bool = False) -> int:
     """`guanlan repair links` 的单一落地：算计划 →（`--yes` 才）写 → 渲染。"""
     try:
         root = require_kb_root(root_dir, writable=yes)
-        plan = plan_relink(root / "wiki")
+        plan = plan_relink(root / "wiki", all_std=all_std)
         if yes and plan.texts:
             apply_relink(root, plan)
     except GuanlanError as exc:
         print(exc, file=sys.stderr)
         return exc.exit_code
-    print(format_plan(plan, applied=yes, json_output=json_output))
+    print(format_plan(plan, applied=yes, json_output=json_output, all_std=all_std))
     return EXIT_OK
+
+
+ALL_STD_HELP = "也修不含「/」的标准号断链（GA-T 5001、GA 3001、GB 7001、ISO 27001…），规则相同"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -308,8 +395,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("-C", "--dir", default=".", help="知识库根目录（默认当前目录）")
     parser.add_argument("--yes", action="store_true", help="确认写盘（不带则只预览）")
     parser.add_argument("--json", action="store_true", help="输出 JSON 契约")
+    parser.add_argument("--all-std", action="store_true", help=ALL_STD_HELP)
     args = parser.parse_args(argv)
-    return relink_entrypoint(args.dir, yes=args.yes, json_output=args.json)
+    return relink_entrypoint(args.dir, yes=args.yes, json_output=args.json, all_std=args.all_std)
 
 
 if __name__ == "__main__":

@@ -198,14 +198,95 @@ def test_relink_ambiguous_left_alone(tmp_path):
     assert not plan.edits and "同号同年有 2 页" in plan.skipped[0].reason
 
 
-def test_relink_skips_table_rows(tmp_path):
-    """表格行里改成 `[[页名|显示]]` 会多一个「|」把单元格拆成两列：跳过、请人工改；去括号的照改。"""
+def test_relink_table_rows_use_escaped_pipe(tmp_path):
+    """表格行里改成 `[[页名\\|显示]]`（转义竖线不拆列，`split_wikilink` 认它）；写后真的解析到 source 页。"""
     root = _kb(tmp_path)
     _std(root, "GAT-122-2021-a", "GA/T 122—2021 新版")
     _page(root, "wiki/concepts/甲.md", body="| 标准 | 说明 |\n|---|---|\n| [[GA/T 122]] | [[GA/T 999]] |\n")
     plan = plan_relink(root / "wiki")
-    assert [(e.old, e.new) for e in plan.edits] == [("[[GA/T 999]]", "GA/T 999")]
-    assert [s.old for s in plan.skipped] == ["[[GA/T 122]]"] and "表格行" in plan.skipped[0].reason
+    assert [(e.old, e.new) for e in plan.edits] == [
+        ("[[GA/T 122]]", "[[GAT-122-2021-a\\|GA/T 122]]"),
+        ("[[GA/T 999]]", "GA/T 999"),
+    ]
+    assert not plan.skipped
+    n_before = len(run_check(root / "wiki").violations)
+    assert relink_entrypoint(root, yes=True, json_output=True) == EXIT_OK
+    assert len(run_check(root / "wiki").violations) == n_before - 2
+
+
+# ── --all-std：不含「/」的标准号 ─────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "text,key,year",
+    [
+        ("GA-T 5001 示例规则集", "GA/T 5001", None),
+        ("GB-T 6001", "GB/T 6001", None),
+        ("GA 3001", "GA 3001", None),
+        ("GB 7001—1999", "GB 7001", "1999"),
+        ("GB7001", "GB 7001", None),  # 代号紧贴编号不能拆成「GB70 01」
+        ("GA-T 4001.3-2016 某某", "GA/T 4001.3", "2016"),
+        ("GA/T 122—2021", "GA/T 122", "2021"),  # 与 parse_std_ref 同键
+        ("JJF 1059.1", "JJF 1059.1", None),
+        ("DB11 9876", "DB11 9876", None),
+        ("ISO 9001", "ISO 9001", None),
+        ("ISO/IEC 27001:2013", "ISO/IEC 27001", "2013"),
+        ("IEC 62443-3-3", "IEC 62443-3-3", None),
+        ("ISO/IEC TR 20000-2", "ISO/IEC TR 20000-2", None),
+    ],
+)
+def test_parse_any_std_ref(text, key, year):
+    ref = stdlink.parse_any_std_ref(text)
+    assert ref is not None and (ref.key, ref.year) == (key, year)
+
+
+@pytest.mark.parametrize("text", ["PM 2.5", "PS 2", "GA 38", "示例部", "QQ群", "TCP/IP", "IPv6"])
+def test_parse_any_std_ref_rejects(text):
+    assert stdlink.parse_any_std_ref(text) is None
+
+
+def test_relink_all_std(tmp_path):
+    """默认只修含「/」的；`all_std` 另修短横、无斜杠代号与 ISO，非标准号的普通断链不列。"""
+    root = _kb(tmp_path)
+    _std(root, "GAT-5001-2011-a", "GA/T 5001—2011 示例规则集")
+    _std(root, "GB-7001-1999-a", "GB 7001—1999 示例编码规则")
+    _page(
+        root,
+        "wiki/concepts/甲.md",
+        body="[[GA-T 5001 示例规则集]]、[[GB 7001]]、[[GA 3001]]、[[ISO/IEC 27001:2013]]、[[示例部]]、[[GA/T 9]]",
+    )
+    assert [e.old for e in plan_relink(root / "wiki").edits] == ["[[GA/T 9]]"]
+    plan = plan_relink(root / "wiki", all_std=True)
+    assert [(e.old, e.new) for e in plan.edits] == [
+        ("[[GA-T 5001 示例规则集]]", "[[GAT-5001-2011-a|GA-T 5001 示例规则集]]"),
+        ("[[GB 7001]]", "[[GB-7001-1999-a|GB 7001]]"),
+        ("[[GA 3001]]", "GA 3001"),
+        ("[[ISO/IEC 27001:2013]]", "ISO/IEC 27001:2013"),
+        ("[[GA/T 9]]", "GA/T 9"),
+    ]
+    assert not plan.skipped  # [[示例部]] 是普通缺页，与本命令无关
+
+
+def test_relink_all_std_cli(tmp_path, capsys):
+    root = _kb(tmp_path)
+    _page(root, "wiki/concepts/甲.md", body="[[GA 3001]]")
+    assert build_parser().parse_args(["repair", "links", "--all-std"]).all_std
+    assert relink_entrypoint(root, yes=False, json_output=True, all_std=True) == EXIT_OK
+    assert [e["new"] for e in json.loads(capsys.readouterr().out)["edits"]] == ["GA 3001"]
+
+
+def test_std_source_index_reads_raw_standard_code(tmp_path):
+    """title 没以标准号开头（模型改写了标题）的 source 页，按 raw_digest 指向的 raw 的 `standard.code` 认。"""
+    root = _kb(tmp_path)
+    (root / "raw" / "std").mkdir()
+    (root / "raw" / "std" / "x.md").write_text(
+        "---\ntitle: 示例服务总线\nstandard:\n  code: GA/T 8001—2017\n---\n\n正文\n", encoding="utf-8"
+    )
+    p = _std(root, "GAT-8001-2017", "示例服务总线技术要求")
+    digest = "raw_digest: 'raw/std/x.md@sha256:" + "0" * 64 + "'"
+    text = p.read_text(encoding="utf-8").replace("sources: []", "sources: []\n" + digest)
+    p.write_text(text, encoding="utf-8")
+    assert std_source_index(root / "wiki") == {"GA/T 8001": [("2017", "GAT-8001-2017")]}
 
 
 def test_relink_keeps_crlf(tmp_path):

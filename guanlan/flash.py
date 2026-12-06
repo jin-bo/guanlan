@@ -50,7 +50,7 @@ from .gate import (
     report_outcome,
     snapshot_raw,
 )
-from .pages import index_md_links, load_page, page_title, split_frontmatter
+from .pages import WIKILINK_RE, index_md_links, load_page, page_title, split_frontmatter, split_wikilink
 from .paths import require_kb_root
 from .provenance import (
     FLASH_KEY,
@@ -68,6 +68,8 @@ from .sourcepage import locate_source_page, source_slug
 # 候选页专用键：Agent 写给 index 的一句话，wrapper 取走、不落进正式页。
 SUMMARY_KEY = "index_summary"
 SUMMARY_MAX_CHARS = 200
+# 提示词里给模型的摘要长度：实测 946 篇里 2 条撞 200 字被硬截成残句，故提示要求更短、硬上限留余量。
+SUMMARY_PROMPT_CHARS = 100
 STAGING_DIR = Path("workspace") / "flash"
 MAX_REPAIR_ATTEMPTS = 2
 # 正文实质字数下限：低于它视为没写完（与 health 桩页阈值同量级，略高以挡「只有标题 + 一句」）。
@@ -88,16 +90,21 @@ FLASH_PROMPT = (
     "超过 2000 行或 4 万字的长资料按标题区间用 `read_file` 的 `offset`/`limit` 分段读到末尾，不要只读开头。\n"
     "2. 写候选页 frontmatter：`title`、`type: source`、`tags`（按 SCHEMA 的词表）、"
     "`sources: ['{slug}']`（只列本篇）、`last_updated: {today}`，"
-    "另加一个 `{summary_key}`：一句话说明本篇是什么、核心内容与关键时间（{summary_max} 字以内，wrapper 用它登记 index）。"
-    "字符串值用单引号。\n"
+    "另加一个 `{summary_key}`：一句话说明本篇的核心内容与关键时间，{summary_max} 字以内，wrapper 用它登记 index。"
+    "`{summary_key}` 接在 index 的标题之后：不要重复标题里已有的标准号、文号，"
+    "不要写「推荐性行业标准」「本标准规定了」之类的套话，不要写 `[[链接]]`。"
+    "字符串值用单引号。{title_rule}\n"
     "3. 正文按 source 页模板写摘要、要点与关键论断，保留关键数字、限定条件与时间（按资料自身日期换算成绝对时间）；"
-    "直接引语逐字照抄。\n"
+    "直接引语逐字照抄。引号只用于资料里逐字存在的原文：转述、概括、几个字段拼成的组合或公式都不加引号。\n"
     "4. 真实体、概念、方法名首次出现写成 `[[名称]]`：{link_rule}"
-    "不要为这些名称建页或读页。\n"
+    "不要为这些名称建页或读页。`tags` 里的词表标签只写在 `tags` 中，不要在正文写成 `[[标签]]`。\n"
     "5. 本篇内部有影响论断的具体缺口时，在候选页就地写 `## ⚠️ 资料冲突与待核` 节（格式见 conventions）；"
     "不做跨资料比对。\n"
     "**不要运行 shell 命令；读写文件只用内置文件工具。** 完成后用一句话说明。"
 )
+# 资料 frontmatter 带 `standard.code`（P4.30.1 封面识别）时追加到第 2 步；候选校验同步检查（`_title_std_problem`）。
+_TITLE_STD_RULE = "本篇是标准文件，`title` 须以标准号「{code}」开头，写成 `'{code} <标准名称>'`。"
+
 _LINK_WITH_CATALOG = (
     "名称优先用文末〈页面名录〉（{fmt}）里已有页的文件名或别名，原文措辞不同时写 `[[页面名|原文措辞]]`；"
     "名录里没有的照写前向引用 `[[名称]]`，断链不阻断。"
@@ -227,10 +234,69 @@ def _single_line(text: str, limit: int) -> str:
     return line if len(line) <= limit else line[: limit - 1] + "…"
 
 
+# 摘要超长时优先截在句读处，不截成残句；句读之前不足一半长度就硬截加省略号。
+_SENTENCE_END = "。；！？;!?"
+
+
+def _clip_summary(text: str, limit: int) -> str:
+    line = re.sub(r"\s+", " ", text).strip()
+    if len(line) <= limit:
+        return line
+    cut = max(line.rfind(ch, 0, limit) for ch in _SENTENCE_END)
+    if cut + 1 >= limit // 2:
+        return line[: cut + 1]
+    return line[: limit - 1] + "…"
+
+
+def _plain_summary(text: str) -> str:
+    """摘要里的 `[[目标|显示]]` → 显示、`[[名称]]` → 名称（去锚点）。
+
+    须在中和方括号之前做：中和后整条链接会漏成「［［GA-T 8001 示例服务总线|示例服务总线］］」（实测 9 处）。
+    """
+
+    def _repl(m: re.Match[str]) -> str:
+        target, alias = split_wikilink(m.group(1))
+        return (alias if alias is not None else target.split("#", 1)[0]).strip()
+
+    return WIKILINK_RE.sub(_repl, text)
+
+
+def raw_standard_code(raw_file: Path) -> str | None:
+    """raw frontmatter 的 `standard.code`（P4.30.1 封面识别写入）；不是标准、读不了 → None。"""
+    try:
+        meta, _ = load_page(raw_file)
+    except (OSError, UnicodeDecodeError):
+        return None
+    std = meta.get("standard") if isinstance(meta, dict) else None
+    code = std.get("code") if isinstance(std, dict) else None
+    return code.strip() if isinstance(code, str) and code.strip() else None
+
+
+def _title_std_problem(title: str, code: str) -> str | None:
+    """标准文件的 title 不以本篇标准号开头 → 问题文案；否则 None。
+
+    按标准号的「代号 编号」比（`stdlink.parse_any_std_ref`，破折号、全角、短横写法不计较）；标准号形状认不出时
+    退回去空白后的前缀比较。title 不以标准号开头，`repair links` 等按 title 认标准的工具就认不出这一篇。
+    """
+    from .stdlink import parse_any_std_ref
+
+    want = parse_any_std_ref(code)
+    if want is not None:
+        got = parse_any_std_ref(title)
+        if got is not None and got.key == want.key:
+            return None
+    elif re.sub(r"\s+", "", title).startswith(re.sub(r"\s+", "", code)):
+        return None
+    return f"title 须以本篇标准号「{code}」开头（资料 frontmatter 的 standard.code），写成 '{code} <标准名称>'"
+
+
 def _read_candidate(
-    staging: Path, slug: str, keep_sources: list[str], today: str
+    staging: Path, slug: str, keep_sources: list[str], today: str, std_code: str | None = None
 ) -> tuple[dict, str, str] | list[str]:
-    """读并校验候选页。通过 → `(meta, body, summary)`（meta 已并好来源、去掉 summary 键）；否则问题清单。"""
+    """读并校验候选页。通过 → `(meta, body, summary)`（meta 已并好来源、去掉 summary 键）；否则问题清单。
+
+    `std_code`：资料是标准文件时它的标准号，title 须以它开头。
+    """
     if staging.is_symlink() or not staging.is_file():
         return [f"候选页 {STAGING_DIR.as_posix()}/{staging.name} 不存在（须用 write_file 写成完整页）"]
     try:
@@ -252,6 +318,8 @@ def _read_candidate(
     title = meta.get("title")
     if not isinstance(title, str) or not title.strip():
         problems.append("title 须为非空字符串")
+    elif std_code and (why := _title_std_problem(title, std_code)):
+        problems.append(why)
     sources = meta.get("sources")
     if not isinstance(sources, list) or not all(isinstance(s, str) for s in sources):
         problems.append(f"sources 须为字符串列表，且含本篇 '{slug}'")
@@ -263,7 +331,7 @@ def _read_candidate(
         return problems
 
     raw_summary = meta.pop(SUMMARY_KEY, None)
-    summary = _single_line(raw_summary, SUMMARY_MAX_CHARS) if isinstance(raw_summary, str) else ""
+    summary = _clip_summary(_plain_summary(raw_summary), SUMMARY_MAX_CHARS) if isinstance(raw_summary, str) else ""
     # 摘要接在 index 登记行的链接之后：中和方括号，免得模型写的 `[x](y)` 被 index 解析成多一条登记
     summary = summary.replace("[", "［").replace("]", "］")
     merged = list(dict.fromkeys([*keep_sources, *sources]))  # 重收录只增不减来源
@@ -332,7 +400,9 @@ def _literal_hits_block(kb: Path, rel: str) -> tuple[str, int, int] | None:
     return "\n".join(parts), hits.pages, hits.chars
 
 
-def build_flash_prompt(kb: Path, rel: str, slug: str, staging_rel: str, today: str) -> str:
+def build_flash_prompt(
+    kb: Path, rel: str, slug: str, staging_rel: str, today: str, std_code: str | None = None
+) -> str:
     from .ingest import _raw_structure_block  # 与 ingest 同一份〈资料结构〉
 
     tail = [_raw_structure_block(kb, rel)]
@@ -365,8 +435,9 @@ def build_flash_prompt(kb: Path, rel: str, slug: str, staging_rel: str, today: s
         slug=slug,
         today=today,
         summary_key=SUMMARY_KEY,
-        summary_max=SUMMARY_MAX_CHARS,
+        summary_max=SUMMARY_PROMPT_CHARS,
         link_rule=link_rule,
+        title_rule=_TITLE_STD_RULE.format(code=std_code) if std_code else "",
     )
     return "\n\n".join([head, *tail])
 
@@ -477,10 +548,11 @@ def run_flash_ingest(
         if line:
             print(line, file=sys.stderr)
 
+    std_code = raw_standard_code(tpath)
     prev_bytes = page.read_bytes() if page.is_file() else None  # 须在运行前取：Agent 越界写会改它
     # 运行中被打断（Ctrl-C / 取消 / 意外异常）也守住「wiki/ 只由 wrapper 写」：还原越界写、删候选再上抛。
     try:
-        result = _run(build_flash_prompt(kb, rel, slug, staging_rel, today))
+        result = _run(build_flash_prompt(kb, rel, slug, staging_rel, today, std_code))
         attempt = 0
         while True:
             raw_changes = diff_raw(raw_before, snapshot_raw(kb))
@@ -509,7 +581,7 @@ def run_flash_ingest(
                 return EXIT_CHECK_FAILED
 
             problems: list[str]
-            parsed = _read_candidate(staging, slug, keep_sources, today)
+            parsed = _read_candidate(staging, slug, keep_sources, today, std_code)
             gate: GateResult | None = None
             if isinstance(parsed, list):
                 problems = parsed

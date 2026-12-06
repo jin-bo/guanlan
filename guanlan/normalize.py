@@ -188,6 +188,7 @@ class Op:
             "std_clause": "无标题条降为正文",
             "std_cover": "删封面行（信息已写进 frontmatter）",
             "std_header": "删本标准号页眉",
+            "std_cell_watermark": "删跨页重复的单格表水印",
             "std_imprint": "删版权页",
             "std_imprint_kept": "疑似版权页（保留）",
             "std_toc_leader": "去目次点线与页码",
@@ -495,8 +496,65 @@ def _std_page_numbers(
         if no in chosen or first_arabic is None or no >= first_arabic:
             continue
         chosen[no] = (idxs[-1], "标准前置页罗马页码")
+    _std_footer_numbers(lines, kinds, pages, delete, have, chosen, arabic_pages)
     for no, (i, rule) in chosen.items():
         delete[i] = Op("page_number", no, lines[i].strip(), rule)
+
+
+_FOOTER_ROMAN_MAX = 4  # 页尾罗马页码只认 I–IV
+
+
+def _std_footer_numbers(
+    lines: list[str],
+    kinds: list[str],
+    pages: list[_Page],
+    delete: dict[int, Op],
+    have: set[int],
+    chosen: dict[int, tuple[int, str]],
+    arabic_pages: set[int],
+) -> None:
+    """标准文件**页尾位置**的页码补删（就地加进 `chosen`）。
+
+    上面的偏移规则要求同一偏移在 ≥2 页上出现，三类实测残留凑不够（一个 946 份标准的库里约 1,100 处紧挨分页锚点
+    的孤立页码）：只有一页正文的标准（全书唯一的阿拉伯页码「1」）、从大书拆出的分件（第 1 页印「27」，中间夹着
+    无页码的空白页，偏移逐页不同）、以及因此没有阿拉伯页码作锚而留下的前置页罗马页码。这里只看位置：页内最后一个
+    非空行、其后只有空行接下一个分页锚点（或文末），且独立成行（上下都是空行或锚点）。
+    - 阿拉伯（≤3 位）：不大于本页 PDF 页序，或全书这类页尾数字随页序严格递增且至少两处；
+    - 罗马：只认 I–IV（前言页码的实际范围；单独的「V」「X」可能是公式量符号、图注），所在页在首个阿拉伯页码页
+      之前，或全书没有阿拉伯页码页。
+    已有页码删除的页、目次页不再删。
+    """
+    arabic: list[tuple[int, int, int]] = []  # (页号, 行, 值)
+    roman: list[tuple[int, int]] = []
+    for p in pages:
+        if p.number in have or p.number in chosen:
+            continue
+        rest = [i for i in p.lines if i not in delete]
+        if not rest or any(_TOC_TITLE_RE.match(re.sub(r"[\s#*_]", "", lines[k])) for k in rest):
+            continue  # 目次页：条目页码可能单独成行落在页尾，由上面的目次页规则处理
+        i = rest[-1]
+        if kinds[i] != "text" or not (i == 0 or kinds[i - 1] in ("blank", "anchor")):
+            continue
+        j = i + 1
+        while j < len(kinds) and kinds[j] == "blank":
+            j += 1
+        if j < len(kinds) and kinds[j] != "anchor":  # 其后只能是下一页锚点或文末
+            continue
+        s = lines[i].strip()
+        if s.isdecimal() and len(s) <= 3 and int(s) >= 1:
+            arabic.append((p.number, i, int(s)))
+        elif (r := _std_roman(s)) is not None and r <= _FOOTER_ROMAN_MAX:
+            roman.append((p.number, i))
+    values = [v for _no, _i, v in arabic]
+    increasing = len(values) >= 2 and all(a < b for a, b in zip(values, values[1:]))
+    for no, i, v in arabic:
+        if increasing or v <= no:
+            chosen[no] = (i, "标准页码（页尾）")
+            arabic_pages.add(no)
+    first_arabic = min(arabic_pages) if arabic_pages else None
+    for no, i in roman:
+        if first_arabic is None or no < first_arabic:
+            chosen[no] = (i, "标准前置页罗马页码（页尾）")
 
 
 def _detect_noise(
@@ -1029,6 +1087,9 @@ def normalize(
             n = sum(1 for o in ops if o.kind == kind)
             if n:
                 summary[key] = n
+        cells = sum(int(o.text.split()[0]) for o in ops if o.kind == "std_cell_watermark")
+        if cells:
+            summary["cell_watermarks_removed"] = cells
         cover = next((o.text for o in ops if o.kind == "std_cover"), None)
         if cover:
             summary["cover_lines_removed"] = int(cover.split()[0])

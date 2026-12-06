@@ -278,3 +278,67 @@ def test_flash_prompt_within_budget_unchanged(kb):
     assert "〈页面名录〉" in prompt
     assert "〈名录命中候选〉" not in prompt
     assert flash_mod._LINK_WITH_HITS not in prompt
+
+
+# ── 摘要清洗、标准文件 title 校验、提示词硬约束 ──────────────────────────
+
+
+def test_flash_summary_strips_wikilinks_before_bracket_neutralizing(kb):
+    """摘要里的 `[[目标|显示]]` → 显示、`[[名称]]` → 名称；不能漏成「［［…|…］］」。普通方括号仍中和。"""
+    summary = "规定[[GA-T 8001 示例服务总线|示例服务总线]]与[[服务注册#接口]]的接口，见[附录](x)"
+    runner = make_runner(_write_candidate(_candidate(summary=summary)))
+    assert run_flash_ingest(_put_raw(kb), root=kb, runner=runner) == EXIT_OK
+    index = (kb / "wiki" / "index.md").read_text(encoding="utf-8")
+    assert "— 规定示例服务总线与服务注册的接口，见［附录］(x)" in index
+    assert "［［" not in index
+
+
+def test_clip_summary_prefers_sentence_end():
+    long = "甲" * 120 + "。" + "乙" * 120
+    assert flash_mod._clip_summary(long, 200) == "甲" * 120 + "。"
+    assert flash_mod._clip_summary("丙" * 300, 200) == "丙" * 199 + "…"  # 句读太靠前 → 硬截
+    assert flash_mod._clip_summary("短句。", 200) == "短句。"
+
+
+def _put_std_raw(kb: Path, code: str = "GA/T 8001—2017") -> str:
+    (kb / "raw" / "doc.md").write_text(
+        f"---\ntitle: '{code} 示例服务总线'\nstandard:\n  code: '{code}'\n---\n\n# 范围\n\n正文\n",
+        encoding="utf-8",
+    )
+    return "raw/doc.md"
+
+
+def _std_candidate(title: str) -> str:
+    return _candidate().replace("title: '示例资料'", f"title: '{title}'")
+
+
+def test_flash_std_title_must_start_with_code(kb):
+    texts = iter([_std_candidate("示例服务总线技术要求"), _std_candidate("GA/T 8001-2017 示例服务总线技术要求")])
+    runner = make_runner(lambda root: _write_candidate(next(texts))(root))
+    assert run_flash_ingest(_put_std_raw(kb), root=kb, runner=runner) == EXIT_OK
+    assert len(runner.calls) == 2  # 首轮 title 没以标准号开头 → 自愈一轮；短横年号写法也算对
+    assert "GA/T 8001—2017" in runner.calls[0]["prompt"] and "须以标准号" in runner.calls[0]["prompt"]
+    assert "title 须以本篇标准号「GA/T 8001—2017」开头" in runner.calls[1]["prompt"]
+
+
+def test_flash_non_std_raw_has_no_title_rule(kb):
+    runner = make_runner(_write_candidate(_candidate()))
+    assert run_flash_ingest(_put_raw(kb), root=kb, runner=runner) == EXIT_OK
+    assert "须以标准号" not in runner.calls[0]["prompt"]
+
+
+def test_title_std_problem():
+    assert flash_mod._title_std_problem("ＧＡ／Ｔ 8001—2017 示例服务总线", "GA/T 8001—2017") is None
+    assert flash_mod._title_std_problem("GA-T 8001 示例服务总线", "GA/T 8001—2017") is None
+    assert flash_mod._title_std_problem("GA/T 8002—2017 别的", "GA/T 8001—2017")
+    assert flash_mod._title_std_problem("示例服务总线 GA/T 8001", "GA/T 8001—2017")
+    assert flash_mod._title_std_problem("Q/XX 1-2020 企业标准", "Q/XX 1-2020") is None  # 形状认不出 → 前缀比
+
+
+def test_flash_prompt_hard_rules(kb):
+    _put_raw(kb)
+    prompt = flash_mod.build_flash_prompt(kb, "doc.md", "doc", "workspace/flash/doc.md", "2026-12-05")
+    assert f"{flash_mod.SUMMARY_PROMPT_CHARS} 字以内" in prompt
+    assert "不要重复标题里已有的标准号" in prompt and "推荐性行业标准" in prompt
+    assert "不要在正文写成 `[[标签]]`" in prompt
+    assert "几个字段拼成的组合或公式都不加引号" in prompt
