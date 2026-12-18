@@ -3,6 +3,12 @@
 本项目所有显著变更记录于此。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。版本号单一来源为 `guanlan/__init__.py`。
 
+## [Unreleased]
+
+### 变更
+
+- **agentao 升到 0.5.27，适配项目信任门**（`guanlan/kbtrust.py`，依赖下限 `agentao[cli]>=0.5.27,<0.6`）：agentao 0.5.27 起，项目的 `.env`、`skills/`、`.agentao/mcp.json` 只在项目被信任时加载，`.env` 也不再从当前目录往上找（只读项目根的 `.env` 与 `~/.env`）。不适配的话，模型 key 写在 `<库>/.env` 的库 ingest / query 都报「没有 key」，Web 的 MCP 诊断页看不到库里的服务器。观澜现在把 `-C` 指定的知识库当作本次运行信任的项目，项目根就是库目录（库嵌在别的 git 仓库里也一样）：`agentao run` 子进程带 `--trust-project`，环境在父进程按 `<库>/.env` → `~/.env` 叠好再传；Web 会话以库为信任项目构造；`guanlan web` / `guanlan im` 启动时载入库的 `.env`；联网抓取读配置的顺序改为进程环境 → `<库>/.env` → `~/.env`。不写 `~/.agentao/trusted_projects.json`。**行为变化**：不再读知识库上级目录里的 `.env`，放在那里的配置请移到 `<库>/.env` 或 `~/.env`。
+
 ## [0.1.45] - 2026-12-05
 
 ### 新增

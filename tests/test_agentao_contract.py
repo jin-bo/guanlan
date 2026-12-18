@@ -1203,3 +1203,42 @@ def test_background_launch_counts_then_cancel_settles(bg_conv) -> None:
     done = store.wait_until_settled(rec["id"], timeout=20)
     assert done is not None and done["status"] in ("cancelled", "failed")
     assert store.count_in_flight() == 0
+
+
+# ── 项目信任门（agentao ≥0.5.27，见 guanlan/kbtrust.py）──────────────────────────────
+
+
+def test_kb_trust_names_the_kb_as_a_trusted_root(tmp_path: Path) -> None:
+    """观澜依赖的三件事：`resolve_project_root(explicit=True)` 原样用库目录（不按 `.git` 往上找）、
+    `decide(mode="trusted")` 不读写信任记录即判信任、`session_env` 叠库的 `.env` 而不写 `os.environ`。"""
+    import os
+
+    from guanlan.kbtrust import kb_session_env, kb_trust
+
+    (tmp_path / ".git").mkdir()
+    kb = tmp_path / "kbs" / "demo"
+    kb.mkdir(parents=True)
+    (kb / ".env").write_text("GUANLAN_CONTRACT_PROBE=kb\n", encoding="utf-8")
+    decision = kb_trust(kb)
+    assert decision.trusted
+    assert Path(decision.project_root) == kb.resolve()
+    assert kb_session_env(kb)["GUANLAN_CONTRACT_PROBE"] == "kb"
+    assert "GUANLAN_CONTRACT_PROBE" not in os.environ
+
+
+def test_web_session_is_built_with_the_kb_trusted(real_conv, real_kb: Path) -> None:
+    """Web 会话把库当作本会话信任的项目建：否则库的 skills/、.agentao/mcp.json 被扣下。"""
+    decision = real_conv.agent.project_trust
+    assert decision.trusted
+    assert Path(decision.project_root) == real_kb.resolve()
+
+
+def test_agentao_run_still_accepts_trust_project() -> None:
+    """`agentao run --trust-project`：观澜给每次子进程都带上（见 runtime.run_agentao）。"""
+    import subprocess
+    import sys
+
+    out = subprocess.run(
+        [sys.executable, "-m", "agentao", "run", "--help"], capture_output=True, text=True, timeout=60
+    )
+    assert "--trust-project" in out.stdout

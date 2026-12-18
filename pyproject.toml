@@ -111,7 +111,13 @@ dependencies = [
     # 不再把残片当最终答复、也不再执行残片里的工具调用——观澜经 `agent.last_turn` 把它当未完成轮处理；同版
     # Cloudflare 520/524 自动重试，`decoded body exceeds` 与 LiteLLM 上下文超限会先压缩历史再重试一次；记忆键与
     # 召回保留中日韩字符（中文记忆提案不再互相覆盖）。观澜不改调用方式。
-    "agentao[cli]>=0.5.24,<0.6",
+    # >=0.5.27：项目信任门——项目的 `.env`、`skills/`、`.agentao/mcp.json` 只在项目被信任时加载，`.env` 不再从
+    # cwd 往上找（只读项目根的与 `~/.env`）；裸 `Agentao(...)` 默认不信任。观澜把 `-C` 指定的库当作本次信任的
+    # 项目、项目根就是库目录（`guanlan/kbtrust.py`）：`agentao run` 带 `--trust-project`，子进程环境在父进程按
+    # `session_env` 叠好；Web 会话传 `project_trust=`；Web / IM 启动即 `load_env_files`；MCP 诊断页传给
+    # `load_mcp_config`。不写 `~/.agentao/trusted_projects.json`。0.5.25 / 0.5.26 的 MCP 图片结果、按端点
+    # 不提供被拒的工具 schema、缓存诊断字段，观澜不改调用方式。
+    "agentao[cli]>=0.5.27,<0.6",
     "pyyaml>=6",        # P2 check：解析页面 frontmatter（见 docs/P2-最小闭环.md 决策2）
     # P4.31 网址导入：`guanlan/fetch.py` 用 httpx 下载（固定解析地址、逐跳检查）。它本已随 agentao 传递安装，
     # 显式声明是因为 fetch.py 是核心模块（将来 CLI `import <url>` 复用），不靠传递依赖。

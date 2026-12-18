@@ -142,6 +142,37 @@ def test_subprocess_runner_passes_scrubbed_env(tmp_path: Path, monkeypatch):
     assert "stdin" not in captured
 
 
+def test_subprocess_runner_trusts_the_kb_and_layers_its_dotenv(tmp_path: Path, monkeypatch, _isolated_home):
+    """agentao ≥0.5.27：子进程带 `--trust-project`；环境在父进程按观澜口径叠好——进程环境 → `<库>/.env` →
+    `~/.env`，no-override。库嵌在别的 git 仓库里也读库自己的 `.env`（项目根 = 库，不按 `.git` 往上找）。"""
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    (repo / ".env").write_text("OPENAI_MODEL=from-repo\n", encoding="utf-8")
+    kb = repo / "kbs" / "demo"
+    kb.mkdir(parents=True)
+    (kb / ".env").write_text("OPENAI_API_KEY=sk-kb\nOPENAI_MODEL=from-kb\nDEEPSEEK_API_KEY=sk-kb-ds\n", encoding="utf-8")
+    (_isolated_home / ".env").write_text("OPENAI_BASE_URL=http://user.example\nOPENAI_MODEL=from-home\n", encoding="utf-8")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-shell")  # 进程环境优先
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_MODEL", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    captured: dict = {}
+
+    def fake_run(cmd, **kwargs):
+        captured.update(kwargs, cmd=cmd)
+        return subprocess.CompletedProcess(cmd, 0, '{"status":"ok","final_text":"x"}', "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert run_agent_task("q", working_directory=kb, skills=()).ok
+    assert "--trust-project" in captured["cmd"]
+    env = captured["env"]
+    assert env["OPENAI_API_KEY"] == "sk-kb"
+    assert env["OPENAI_MODEL"] == "from-kb"  # 库先于 ~/.env，仓库根的 .env 不读
+    assert env["OPENAI_BASE_URL"] == "http://user.example"
+    assert env["DEEPSEEK_API_KEY"] == "sk-shell"
+    assert "OPENAI_API_KEY" not in os.environ  # 只给子进程，不写自己的环境
+
+
 def test_drop_poisoned_api_keys_is_in_place_and_idempotent(monkeypatch):
     """进程内路径：就地摘除、返回被摘名字、重复调用安全（Web 每建会话都会走一次）。"""
     monkeypatch.setenv("ANTHROPIC_API_KEY", "")

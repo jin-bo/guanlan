@@ -163,15 +163,19 @@ def test_process_env_wins_over_dotenv(tmp_path, monkeypatch):
     assert fetch.fallback_mode(kb) == "none"
 
 
-def test_dotenv_found_by_walking_up_from_cwd(tmp_path, monkeypatch):
-    """库里没有 .env：与 agentao 一样从当前目录往上找（如 ~/.env）。"""
+def test_dotenv_not_searched_upward_but_user_env_read(tmp_path, monkeypatch, _isolated_home):
+    """库里没有 .env：与 agentao ≥0.5.27 一样不往上找，只读 `~/.env`。"""
     (tmp_path / ".env").write_text("AGENTAO_WEB_FETCH_ALLOW_CIDRS=198.18.0.0/15\n", encoding="utf-8")
     sub = tmp_path / "a" / "b"
     sub.mkdir(parents=True)
     monkeypatch.chdir(sub)
     kb = tmp_path / "kb-without-env"
     kb.mkdir()
-    assert [str(n) for n in fetch.allow_networks(kb)] == ["198.18.0.0/15"]
+    assert not fetch.allow_networks(kb)  # 上级目录的 .env 不再读
+    (_isolated_home / ".env").write_text("AGENTAO_WEB_FETCH_ALLOW_CIDRS=100.64.0.0/10\n", encoding="utf-8")
+    assert [str(n) for n in fetch.allow_networks(kb)] == ["100.64.0.0/10"]
+    (kb / ".env").write_text("AGENTAO_WEB_FETCH_ALLOW_CIDRS=198.18.0.0/15\n", encoding="utf-8")
+    assert [str(n) for n in fetch.allow_networks(kb)] == ["198.18.0.0/15"]  # 库的 .env 先于 ~/.env
 
 
 def test_redirect_to_private_blocked(tmp_path):

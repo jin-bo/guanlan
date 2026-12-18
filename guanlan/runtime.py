@@ -23,7 +23,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -152,7 +152,7 @@ def poisoned_api_key_names(env: dict[str, str] | None = None) -> list[str]:
     return sorted(k for k, v in items.items() if _is_poisoned_key(k, v))
 
 
-def scrubbed_environ() -> dict[str, str]:
+def scrubbed_environ(base: Mapping[str, str] | None = None) -> dict[str, str]:
     """`os.environ` 的副本，剔除毒空 `*_API_KEY`——喂给 `agentao run` 子进程用。
 
     **为什么需要**：Claude Code 会给子进程注入 `ANTHROPIC_API_KEY=''` 以掐断子进程的 LLM 调用。
@@ -168,7 +168,8 @@ def scrubbed_environ() -> dict[str, str]:
     **硬约束**：只删空串、**绝不注入或读取任何真 key**（守「脚本零 LLM、wrapper 不持 API key」不变量
     ——删一个毒空值 ≠ 持钥）。与本接缝不继承父进程 stdin（prompt 经 `input=` 自管管道）同类：都是「喂给子进程前的环境清洗」。
     """
-    return {k: v for k, v in os.environ.items() if not _is_poisoned_key(k, v)}
+    items = os.environ if base is None else base
+    return {k: v for k, v in items.items() if not _is_poisoned_key(k, v)}
 
 
 # ───────── 信封编码契约（issue #50：Windows GBK locale 下解码 agentao 输出失败）─────────
@@ -179,7 +180,7 @@ ENVELOPE_ENCODING = "utf-8"
 ENVELOPE_ERRORS = "replace"
 
 
-def envelope_child_env() -> dict[str, str]:
+def envelope_child_env(working_directory: Path | None = None) -> dict[str, str]:
     """喂给 `agentao run` 的环境：`scrubbed_environ()` 之上再**显式钉死子进程 std 流编码为 UTF-8**。
 
     **为什么需要**（issue #50）：`--format json` 的 stdout 信封是**机器协议**，两端必须约定同一个
@@ -213,8 +214,18 @@ def envelope_child_env() -> dict[str, str]:
     `capture_output` 在 Windows 走 `_readerthread`，解码异常死在 subprocess 内部线程里，父进程
     `try/except` 够不着，只会再次拿到 `proc.stdout is None`（issue #50 报告的 traceback 即此形态）。
     所以「保持 strict、捕获 `UnicodeDecodeError`」这条路在 Windows 上根本走不通。
+
+    给了 `working_directory`（知识库根）时，底子是该库的会话环境（`kbtrust.kb_session_env`：进程环境之上
+    叠 `<库>/.env` 与 `~/.env`）。agentao ≥0.5.27 不再从 cwd 往上找 `.env`、未信任项目的 `.env` 也不加载，
+    而子进程的 `--trust-project` 按 agentao 自己的规则定项目根（库嵌在别的 git 仓库里时是仓库根），
+    故在父进程按观澜的口径（项目根 = 知识库）算好再传，模型 key 的来源与升级前一致。
     """
-    env = scrubbed_environ()
+    base = None
+    if working_directory is not None:
+        from .kbtrust import kb_session_env
+
+        base = kb_session_env(working_directory)
+    env = scrubbed_environ(base)
     env["PYTHONIOENCODING"] = ENVELOPE_ENCODING
     return env
 
@@ -323,6 +334,9 @@ def _subprocess_runner(
         "reject",
         "--max-iterations",
         str(max_iterations),
+        # agentao ≥0.5.27 项目信任门：用户用 -C 指定的知识库本次即信任（不写信任记录），
+        # 否则知识库的 skills/、.agentao/mcp.json 被扣下（见 kbtrust 模块说明）
+        "--trust-project",
     ]
     for skill in skills:
         cmd += ["--skill", skill]
@@ -353,7 +367,7 @@ def _subprocess_runner(
                 input=run_spec_text(prompt, instructions),
                 # 显式传 env（不再裸继承）：剔除毒空 `*_API_KEY`（见 scrubbed_environ）+ 钉死子端
                 # std 流编码（见 envelope_child_env），其余逐项照传。
-                env=envelope_child_env(),
+                env=envelope_child_env(Path(working_directory)),
                 start_new_session=new_session,
                 # Windows 上 start_new_session 不生效（控制台 Ctrl+C 会送到同一控制台的全部进程）：
                 # 改用新进程组，子进程收不到 CTRL_C_EVENT，「第一次 Ctrl+C = 本篇后暂停」才成立。

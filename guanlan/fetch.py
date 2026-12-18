@@ -187,27 +187,37 @@ def check_url(url: str) -> str:
 
 
 def agentao_setting(name: str, env_root: Path | None) -> str:
-    """读一个 agentao 配置项，查找顺序与 agentao 一致：进程环境 → `<库>/.env` → 从当前目录往上的第一个 `.env`。
+    """读一个 agentao 配置项，查找顺序与 agentao ≥0.5.27 一致：进程环境 → `<库>/.env` → `~/.env`。
 
+    `env_root` 是知识库根（观澜口径：库即本次信任的项目，见 `kbtrust`）；`None` 取当前目录。不再从当前目录
+    往上找 `.env`（agentao 0.5.27 起不找）。空值视同未设，与 agentao 的 no-override 一致。
     Web 宿主可能在任何 Agent 构造之前就开始下载，那时 agentao 还没把 `.env` 载入进程环境，只看 `os.environ`
     会漏掉写在 `.env` 里的配置。这里只读值、不改进程环境。
     """
     value = os.environ.get(name)
-    if value is not None:
+    if value is not None and value.strip():
         return value
     try:
-        from dotenv import dotenv_values, find_dotenv
+        from dotenv import dotenv_values
     except ImportError:  # python-dotenv 随 agentao 安装；缺了就只认进程环境
-        return ""
-    candidate = env_root / ".env" if env_root is not None else None
-    path = str(candidate) if candidate is not None and candidate.is_file() else find_dotenv(usecwd=True)
-    if not path:
-        return ""
-    try:
-        values = _dotenv_cached(path, dotenv_values)
-    except (OSError, ValueError):
-        return ""
-    return (values.get(name) or "").replace("\x00", "")
+        return value or ""
+    from agentao._env import user_env_path
+    from agentao.trust import is_user_home
+
+    root = Path(env_root) if env_root is not None else Path.cwd()
+    files = [] if is_user_home(root) else [root / ".env"]
+    files.append(user_env_path())
+    for candidate in files:
+        if not candidate.is_file():
+            continue
+        try:
+            values = _dotenv_cached(str(candidate), dotenv_values)
+        except (OSError, ValueError):
+            continue
+        found = (values.get(name) or "").replace("\x00", "")
+        if found.strip():
+            return found
+    return value or ""
 
 
 # 一次下载每一跳都要查好几个变量（代理三四个、no_proxy 两个）：同一份 `.env` 只在内容变了（mtime / 大小）时重新解析
@@ -232,7 +242,7 @@ def allow_networks(env_root: Path | None = None) -> tuple:
     """`AGENTAO_WEB_FETCH_ALLOW_CIDRS`：逗号或空白分隔的网段 / 单个 IP，非法项跳过（与 agentao 的解析一致）。
 
     默认空：本机与内网地址一律拒。开着 Clash / Surge 等 fake-ip 代理的机器所有域名都解析到 `198.18.0.0/15`，
-    须在这里放行这一段（写进 `<库>/.env`；或从启动目录往上能找到的 `.env`，如在家目录下启动时的 `~/.env`）。
+    须在这里放行这一段（写进 `<库>/.env` 或 `~/.env`）。
     """
     nets = []
     for token in re.split(r"[,\s]+", agentao_setting(ALLOW_CIDRS_ENV, env_root).strip()):

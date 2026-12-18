@@ -32,6 +32,8 @@ from agentao.mcp.config import (
 )
 from agentao.paths import user_root
 
+from ..kbtrust import kb_trust
+
 # 两份配置文件的**展示名**（不外泄绝对路径 / 用户名）。与 agentao 的读取位置一一对应。
 PROJECT_LABEL = ".agentao/mcp.json"
 USER_LABEL = "~/.agentao/mcp.json"
@@ -336,7 +338,7 @@ def read_config(root: Path) -> dict:
     _raw_server_names(project_path, PROJECT_LABEL, errors)
     user_names = _raw_server_names(user_path, USER_LABEL, errors)
     try:
-        merged = load_mcp_config(project_root=root, user_root=user_dir)
+        merged = load_mcp_config(project_root=root, user_root=user_dir, project_trust=kb_trust(root))
     except Exception:  # noqa: BLE001 — 不因坏配置 500 掉整个面板，但**必须**留下痕迹
         merged = {}
         # 上一句吞掉异常是对的，"顺手把 errors 留空"就不是——那正好把坏配置渲染成
@@ -423,7 +425,7 @@ def check_servers(root: Path, *, name: str | None = None) -> list[dict]:
     startup 的最大值。
     """
     try:
-        configs = load_mcp_config(project_root=root, user_root=user_root())
+        configs = load_mcp_config(project_root=root, user_root=user_root(), project_trust=kb_trust(root))
     except Exception as exc:  # noqa: BLE001 — 上游对形状不设防，一条坏条目就整份抛
         # 展示端容忍这种输入（它另读原文、如实记 config_errors），检查端不行：连都不知道要连谁。
         # 但也不该是 500——那让前端只显示「HTTP 500」，一个字都不提配置文件才是原因。
