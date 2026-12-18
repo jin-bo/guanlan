@@ -64,6 +64,24 @@ def test_no_join_after_sentence_end_or_before_heading():
     assert not [o for o in r.ops if o.kind == "join"]
 
 
+def test_url_colon_at_page_end_is_not_a_clause_break():
+    """页末以网址收尾不接句：网址不被拆成 `http:` + 下一页的 `//…`，也不整段挪去与下一页正文粘连。"""
+    src = "更多信息见网址，http://a.cn\n\n<!-- page 2 -->\n\n上述网址提供完整的说明与下载，供读者查阅。\n"
+    r = normalize(src, title_hint="t")
+    assert "//a.cn" not in r.body.split("<!-- page 2 -->")[1]
+    assert "更多信息见网址，http://a.cn\n" in r.body
+    assert not [o for o in r.ops if o.kind == "join"]
+
+
+def test_html_table_line_is_not_joined_across_pages():
+    """整张表输出成一行 `<table>…</table>`：不从表里切残句，`</table>` 不被挪到下一页。"""
+    table = "<table><tr><td>异常行为</td><td>处理</td></tr><tr><td colspan=\"2\">“✓”代表应给出处理结果。</td></tr></table>"
+    src = f"表 A.4 处理表\n\n{table}\n\n<!-- page 2 -->\n\n工作态异常包括安全监控和运行监测中的异常，如表 A.5 所示。\n"
+    r = normalize(src, title_hint="t")
+    assert table in r.body
+    assert not [o for o in r.ops if o.kind == "join"]
+
+
 def test_latin_join_adds_space_and_hyphen_rejoins():
     src = "the quick brown\n\n<!-- page 2 -->\n\nfox jumps over, and more text here.\n\ninter-\n\n<!-- page 3 -->\n\nnational law applies.\n"
     r = normalize(src, title_hint="t")

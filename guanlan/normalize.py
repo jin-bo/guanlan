@@ -83,6 +83,11 @@ def fence_closes(open_mark: str, line: str) -> bool:
 _IMAGE_LINE_RE = re.compile(r"^\s*!\[")
 _COMMENT_RE = re.compile(r"^\s*<!--")
 _HTML_TAG_RE = re.compile(r"^\s*</?[A-Za-z][^>]*>\s*$")
+# 以块级 HTML 标签起头的行（转换器把整张表输出成一行 `<table>…</table>`）：分类上仍算正文（计字数），
+# 但跨页接句不碰它——从表格行里切「残句」会把 `</td></tr></table>` 挪到下一页
+# 页末以网址收尾：网址后不会接着写正文，接合只会把网址与下一页正文粘成一串
+_URL_TAIL_RE = re.compile(r"(?:https?|ftp)://\S+$")
+_HTML_BLOCK_START_RE = re.compile(r"^\s*</?(?:table|thead|tbody|tr|td|th|div|ul|ol|li|dl|figure|details)\b", re.IGNORECASE)
 
 # 罗马页码只认 i/v/x 组成、≤ xxxix 的形态（前言页码的实际范围）：c/d/l/m 会把试卷的选项行「C」「D」、
 # 单词「Mix」误当页码；单个大写字母（I/V/X）同样常是选项或编号，只认小写的单字母。
@@ -856,6 +861,8 @@ def _join_sentences(
         nxt = lines[k].lstrip()
         if not prev or not nxt or prev[-1] in _SENTENCE_END or _key(prev) in no_join_after:
             continue
+        if _HTML_BLOCK_START_RE.match(prev) or _HTML_BLOCK_START_RE.match(nxt) or _URL_TAIL_RE.search(prev):
+            continue
         if _join_vetoed(lines, kinds, j, prev, nxt, standard=standard):
             continue
         m = PAGE_ANCHOR_RE.match(lines[a])
@@ -868,7 +875,11 @@ def _join_sentences(
         else:
             head, rest = nxt[: cut + 1], nxt[cut + 1 :].lstrip()
         head_len = _nonws_len(head.rstrip("".join(_BREAK_PUNCT)))
-        last = max((n for n, ch in enumerate(prev) if ch in _CLAUSE_PUNCT), default=-1)
+        # 与 head 同理：`http://` 的冒号不是残句起点（否则 `//www…` 被挪到下一页）
+        last = max(
+            (n for n, ch in enumerate(prev) if ch in _CLAUSE_PUNCT and not (ch == ":" and prev.startswith("//", n + 1))),
+            default=-1,
+        )
         residual = prev[last + 1 :]
         if _nonws_len(residual) >= head_len:
             lines[j] = _join(prev, head)
