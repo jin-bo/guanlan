@@ -17,6 +17,7 @@ from pathlib import Path
 import uvicorn
 
 from ..errors import EXIT_OK, EXIT_USAGE, GuanlanError
+from ..kbtrust import load_kb_env
 from ..paths import require_kb_root
 from ..runtime import AgentRunner
 from .app import create_app
@@ -133,6 +134,10 @@ def serve(
     if agent_log is None:
         agent_log = not reader
     kb = require_kb_root(root, writable=True)
+    # agentao ≥0.5.27：库的 `.env` 只在项目被信任时加载、且不再从 cwd 往上找。Web 只服务这一个库，
+    # 启动即按观澜口径（项目根 = 库、本次信任）把 `<库>/.env` 与 `~/.env` 载入进程环境：
+    # 联网抓取、`/model` 切 provider 都从进程环境取配置，且可能早于第一个会话（见 kbtrust）。
+    load_kb_env(kb)
     profile_line = startup_line(profile, kb)  # 显式 --profile 不合格即抛，拒绝启动（决策W2）
     _ensure_port_free(HOST, port)
     if agent_log:

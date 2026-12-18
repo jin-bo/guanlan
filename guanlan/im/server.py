@@ -57,34 +57,22 @@ _logger = logging.getLogger("guanlan.im")
 
 
 # ── 装配前置 ────────────────────────────────────────────────────────────────
-def load_dotenv_for_im() -> None:
-    """把 `.env` 里的值 `setdefault` 进 `os.environ`（决策P4.21-78）。
+def load_dotenv_for_im(root: str | Path | None = None) -> None:
+    """把知识库的 `.env` 与 `~/.env` 载入 `os.environ`（no-override，决策P4.21-78）。
 
     **为什么必须显式做这一步**：进程里确实有人加载 `.env`——但那是 `build_from_environment`，
     而它要等到**第一次建 `Conversation`** 才跑，那已经在 `adapter.start()` **之后**了。
     于是「模型 API key 从 `.env` 读得到、飞书 App ID/Secret 读不到」，同一个文件对两类凭据
     行为不一致，而用户完全没有理由预期这种差别。
 
-    **刻意复用 agentao 的 `safe_load_dotenv`**（而不是自己调 `dotenv`）：要的正是**逐字节同一套
-    语义**——同样 `find_dotenv(usecwd=True)` 从 cwd 逐级上溯、同样 `os.environ.setdefault`
-    的 **no-override**（真环境变量永远压过 `.env`）、同样剔除粘贴进来的 NUL 字节。
-    自己再写一遍必然漂移，而漂移的表现会是"某个 key 在这条路上读得到、在那条路上读不到"。
-
-    它是 agentao 的**私有模块**，故留一条 `python-dotenv` 兜底：上游哪天改了名，
-    该失败的是这一个函数，而不是让 `guanlan im` 在启动时炸一个 ImportError。
-
-    `setdefault` 语义使本函数**幂等**，与随后 `build_from_environment` 自己那次加载不冲突。
+    走 `kbtrust.load_kb_env`，与 Web 宿主、`agentao run` 子进程同一口径：项目根 = 知识库
+    （`root`；`im-identify` 不接 `-C`，取当前目录），本次信任，读 `<库>/.env` 再读 `~/.env`，
+    no-override、空值视同未设、剔除 NUL 字节——逐字节是 agentao 自己的加载（agentao ≥0.5.27
+    不再从 cwd 往上找 `.env`，故不再用无参的 `safe_load_dotenv`）。幂等。
     """
-    try:
-        from agentao._env import safe_load_dotenv  # 私有模块，见 docstring
-    except ImportError:  # pragma: no cover - 仅在上游改名时走到
-        from dotenv import find_dotenv, load_dotenv
+    from ..kbtrust import load_kb_env
 
-        path = find_dotenv(usecwd=True)
-        if path:
-            load_dotenv(path)  # 同为 no-override
-        return
-    safe_load_dotenv()
+    load_kb_env(Path(root).expanduser().resolve() if root is not None else Path.cwd())
 
 
 def _split_env_ids(raw: str | None) -> list[str]:
@@ -458,7 +446,7 @@ def serve_im(
     # ★ **早于 `build_policy` 与 `adapter.start()`**（决策P4.21-78）：前者要读
     # `--allow-user-env` 指向的变量，后者要读平台凭据——两者都该能从 `.env` 取到，
     # 而 `build_from_environment` 那次加载来得太晚（第一次建会话时才跑）。
-    load_dotenv_for_im()
+    load_dotenv_for_im(root)
     kb = require_kb_root(root, writable=False)  # ① 只读门（与 MCP 宿主同，决策P4.10-3）
     policy = build_policy(  # ② 白名单：四者全空 → EXIT_USAGE
         allow_user=allow_user,

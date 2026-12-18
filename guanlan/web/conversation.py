@@ -31,6 +31,7 @@ from agentao.transport import AgentEvent, EventType, gate_note
 from agentao.tools.goal import UpdateGoalTool
 
 from ..gate import REPAIR_PROMPT, _render_violations
+from ..kbtrust import kb_trust
 from ..runtime import drop_poisoned_api_keys
 from ..search import CorpusCache
 from ..skill import SKILL_NAME
@@ -462,6 +463,9 @@ class Conversation:
         # engine 上（用户规则保留），两点置位一次做齐、且不发 PERMISSION_MODE_CHANGED——开局是状态、
         # 不是切换。非法姿态已在 __init__ 开头拦下（factory 收得下 full-access，Web 不收，决策P4.5-1）。
         opts["permission_mode"] = mode
+        # agentao ≥0.5.27 项目信任门：知识库即本会话信任的项目，项目根就是库目录（见 kbtrust）。
+        # 不传则按信任记录办，未信任时库的 skills/、.agentao/mcp.json、.env 都被扣下。
+        opts["project_trust"] = kb_trust(kb)
         if self._bg_store is not None:
             # P4.37 §3.1：后台子 Agent 不向父 transport 发事件；开 relay 才拿得到它的工具进展。
             opts["relay_subagent_events"] = True

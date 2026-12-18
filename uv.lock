@@ -12,7 +12,7 @@ resolution-markers = [
 
 [[package]]
 name = "agentao"
-version = "0.5.24"
+version = "0.5.27"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anthropic" },
@@ -27,9 +27,9 @@ dependencies = [
     { name = "tree-sitter", marker = "sys_platform == 'win32'" },
     { name = "tree-sitter-powershell", marker = "sys_platform == 'win32'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/db/2f/838c7965a158eb1a780c04ddf4b3bdec1fe0513721f321b5c977f8248a4b/agentao-0.5.24.tar.gz", hash = "sha256:9d8f19b3ef264ab9e34379d58e23602c6c507bb8ef05632dc2e638c8310cb575", size = 1710661, upload-time = "2026-12-03T11:09:02.269Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/f5/dd/13ced4ac192e07d1ce33c5047e7e2bda60f399accc76f405a2472a37475e/agentao-0.5.27.tar.gz", hash = "sha256:e7c1ba30917c5749c0e3aff7206122425e58392a46d799003fba2e5e0299a44b", size = 1831938, upload-time = "2026-12-18T04:32:41.226Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/94/c5/be7ab485fdfef712c96fcaa635c596de3b5d9a3cba043c7ac2bf1272428f/agentao-0.5.24-py3-none-any.whl", hash = "sha256:d5723ca9ea24391b1efdd9861704d0223b8bb62697fae02fe60422664b991708", size = 1539258, upload-time = "2026-12-03T11:09:00.531Z" },
+    { url = "https://files.pythonhosted.org/packages/e6/50/b0df0a079692dfd6e6b447e776646cddf7bd812c2b08121e04db6472bd71/agentao-0.5.27-py3-none-any.whl", hash = "sha256:1a46923d94b83191c978436c6796525779d70368c7c3b8c76d01458f7d2d35dc", size = 1626138, upload-time = "2026-12-18T04:32:39.551Z" },
 ]
 
 [package.optional-dependencies]
@@ -705,7 +705,7 @@ test = [
 
 [package.metadata]
 requires-dist = [
-    { name = "agentao", extras = ["cli"], specifier = ">=0.5.24,<0.6" },
+    { name = "agentao", extras = ["cli"], specifier = ">=0.5.27,<0.6" },
     { name = "anyio", marker = "extra == 'im'", specifier = ">=4.1" },
     { name = "anyio", marker = "extra == 'im-feishu'", specifier = ">=4.1" },
     { name = "anyio", marker = "extra == 'im-weixin'", specifier = ">=4.1" },
