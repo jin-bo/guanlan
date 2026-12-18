@@ -3,14 +3,15 @@
 本项目所有显著变更记录于此。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。版本号单一来源为 `guanlan/__init__.py`。
 
-## [Unreleased]
+## [0.1.46] - 2026-12-18
 
 ### 变更
 
-- **agentao 升到 0.5.27，适配项目信任门**（`guanlan/kbtrust.py`，依赖下限 `agentao[cli]>=0.5.27,<0.6`）：agentao 0.5.27 起，项目的 `.env`、`skills/`、`.agentao/mcp.json` 只在项目被信任时加载，`.env` 也不再从当前目录往上找（只读项目根的 `.env` 与 `~/.env`）。不适配的话，模型 key 写在 `<库>/.env` 的库 ingest / query 都报「没有 key」，Web 的 MCP 诊断页看不到库里的服务器。观澜现在把 `-C` 指定的知识库当作本次运行信任的项目，项目根就是库目录（库嵌在别的 git 仓库里也一样）：`agentao run` 子进程带 `--trust-project`，环境在父进程按 `<库>/.env` → `~/.env` 叠好再传；Web 会话以库为信任项目构造；`guanlan web` / `guanlan im` 启动时载入库的 `.env`；联网抓取读配置的顺序改为进程环境 → `<库>/.env` → `~/.env`。不写 `~/.agentao/trusted_projects.json`。**行为变化**：不再读知识库上级目录里的 `.env`，放在那里的配置请移到 `<库>/.env` 或 `~/.env`。
+- **agentao 升到 0.5.27，适配项目信任门**（`guanlan/kbtrust.py`，依赖下限 `agentao[cli]>=0.5.27,<0.6`）：agentao 0.5.27 起，项目的 `.env`、`skills/`、`.agentao/mcp.json` 只在项目被信任时加载，`.env` 也不再从当前目录往上找（只读项目根的 `.env` 与 `~/.env`）。不适配的话，模型 key 写在 `<库>/.env` 的库 ingest / query 都报「没有 key」，Web 的 MCP 诊断页看不到库里的服务器。观澜现在把 `-C` 指定的知识库当作本次运行信任的项目，项目根就是库目录（库嵌在别的 git 仓库里也一样）：`agentao run` 子进程的环境在父进程按 `<库>/.env` → `~/.env` 叠好再传，项目根恰是知识库本身时带 `--trust-project`（库嵌在别的 git 仓库里时不带，免得连带信任用户没指定的外层仓库及其 `skills/`、`mcp.json`）；Web 会话以库为信任项目构造；`guanlan web` / `guanlan im` 启动时载入库的 `.env`；联网抓取读配置的顺序改为进程环境 → `<库>/.env` → `~/.env`。不写 `~/.agentao/trusted_projects.json`。**行为变化**：不再读知识库上级目录里的 `.env`，放在那里的配置请移到 `<库>/.env` 或 `~/.env`。
 
 ### 修复
 
+- **`.env` 读不了时报清楚的错误**（`guanlan/runtime.py`、`guanlan/kbtrust.py`）：`<库>/.env` 或 `~/.env` 不是 UTF-8（如 Windows 上存成 GBK）或不可读时，ingest / query 等不再抛 traceback、也不再误报「agentao 不在 PATH」；`guanlan web` / `im` 启动时同样给出提示。
 - **标准文件整理不再把含「应用」「响应」「可信」的条标题降为正文**（`guanlan/stdnorm.py`，`docs/P4.30.1-标准文件整理.md` §2.5）：无标题条的判定按字面找「应 / 可」，「3.1.9 事件响应 incident response」「6.3.1 应用保护(O.Application_Protection)」「8.22 可测量的生命周期模型(ALC_LCD.2)」都被当成要求句去掉了标题标记，拆分与目录层级随之出错。现在先抹掉「应用」「响应」「供应」「应急」「可信」「可用」「可能」和「可X的 / 可X性」这类非情态词再判；术语条目（英文术语在末尾）与以组件代码括注收尾的条标题一律保持标题。「应对…进行」「不应用于」仍按情态词算。某实际库 624 份标准回放：被降的条标题 950 → 554 处，恢复的抽查均为真标题；按条拆分的术语卷边界会随之移动。
 - **跨页接句不再拆网址、不再切表格**（`guanlan/normalize.py`、`guanlan/stdnorm.py`，`docs/P4.30.1-标准文件整理.md` §2.6）：页末的 `http://…` 被当成「`http:`」+ 残句，`//www…` 挪到下一页并与参考文献条目粘成一行；整张表输出成一行 `<table>…</table>` 时，从表里切出「残句」，把 `</td></tr></table>` 或半个单元格挪到下一页，或把上一页正文残句粘到表格行前。现在页末以网址收尾不接、上一页末行或下一页首行以块级 HTML 标签开头不接，算残句起点时不把 `://` 的冒号当句读；标准模式下页首的参考文献条目「[n]」也不接。同一回放：接句 3,895 → 3,408 处，减少的都落在这三类。已入库的 raw 不会自动重整，需要时用 `repair raw` 换入。
 
