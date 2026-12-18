@@ -164,13 +164,27 @@ def test_subprocess_runner_trusts_the_kb_and_layers_its_dotenv(tmp_path: Path, m
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     assert run_agent_task("q", working_directory=kb, skills=()).ok
-    assert "--trust-project" in captured["cmd"]
+    # 库嵌在 git 仓库里：不带路径的 --trust-project 会信任外层仓库，故不带
+    assert "--trust-project" not in captured["cmd"]
     env = captured["env"]
     assert env["OPENAI_API_KEY"] == "sk-kb"
     assert env["OPENAI_MODEL"] == "from-kb"  # 库先于 ~/.env，仓库根的 .env 不读
     assert env["OPENAI_BASE_URL"] == "http://user.example"
     assert env["DEEPSEEK_API_KEY"] == "sk-shell"
     assert "OPENAI_API_KEY" not in os.environ  # 只给子进程，不写自己的环境
+    standalone = tmp_path / "standalone-kb"
+    standalone.mkdir()
+    assert run_agent_task("q", working_directory=standalone, skills=()).ok
+    assert "--trust-project" in captured["cmd"]  # 项目根就是库：本次信任它
+
+
+def test_unreadable_kb_dotenv_is_a_clear_runtime_error(tmp_path: Path, monkeypatch):
+    """`<库>/.env` 不是 UTF-8（如 Windows 上存成 GBK）：报清楚的运行时错误，不抛 traceback、不起子进程。"""
+    (tmp_path / ".env").write_bytes("OPENAI_MODEL=模型\n".encode("gbk"))
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("不该起子进程"))
+    r = run_agent_task("q", working_directory=tmp_path, skills=())
+    assert not r.ok and r.error_type == "runtime_error"
+    assert ".env" in r.final_text and "UTF-8" in r.final_text
 
 
 def test_drop_poisoned_api_keys_is_in_place_and_idempotent(monkeypatch):
