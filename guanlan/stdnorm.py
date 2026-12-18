@@ -69,11 +69,25 @@ _TERMS_CHAPTER_RE = re.compile(r"^(\d{1,2})\s*术语(?:和|与)?定义$")
 _TOP_CLAUSE_RE = re.compile(r"^(\d{1,2})\s+(?!\d)\S")  # 单级编号 + 空白 + 非数字（「4 通用要求」，不含「4.1」）
 _SHALL_RE = re.compile(r"应当|不应|应|宜|可")
 _UNTITLED_MIN_CHARS = 20
+# 无标题条判定前先抹掉含「应 / 可」却不是情态词的词：「应用」「响应」「可信」「可用性」「不可伪造的」。
+# 「应对」不在其列（「应对日志进行审计」是「应 + 对」），「不应用于」的「应用」也不抹（是「不应 + 用于」）
+_NON_MODAL_RE = re.compile(
+    r"(?<!不)应用|响应|相应|对应|适应|反应|供应|应急|应答|应变|回应|感应|效应|呼应|顺应"
+    r"|可能|不?可[\u4e00-\u9fff]{1,2}(?:的|性)"
+    r"|可信|可用|可选|可控|可靠|可追溯|可测|可视|可编程|可执行|可移动|可扩展|可审计|可恢复|许可|认可|可疑|可读|可写"
+    r"|可见|可达|可识别|可变|可逆|可预|可配置|可管理|可验证|可证明|可度量|可观察|可移植|可维护|可替换|可接受|可承受"
+    r"|可计算|可访问|可撤销|可穿戴|可携带|可解释|可伸缩|可插拔|可定制|可删除|可更新|可加载|可升级|可感知|可链接"
+    r"|可分离|可组合|可兼容|可迁移|可复制|可交换|可重"
+)
+# 标题形态，不论是否含情态词都不降：术语条目「3.1.41 软件应用 software application」（英文只在末尾），
+# 带组件代码括注的条标题「7.39 影响不可观察性的信息的分配(FPR_UNO.2)」
+_TERM_TAIL_RE = re.compile(r"^[^A-Za-z]*[\u4e00-\u9fff）)]\s+[A-Za-z][^\u4e00-\u9fff]*$")
+_CODE_TAIL_RE = re.compile(r"[(（][^()（）\u4e00-\u9fff]*[A-Za-z][^()（）\u4e00-\u9fff]*[)）]\s*$")
 
 # 跨页接句：标准模式下多认的页首结构标记（§2.6）。只做否决，不产生新的接合
 STD_STRUCT_START_RE = re.compile(
     r"^(?:\d{1,3}(?:\.\d{1,3})+\.?\s|[A-Z]\.\d{1,3}|[a-z][)）]|\d{1,2}[)）]|注\s*\d*\s*[:：]|示例\s*\d*\s*[:：]"
-    r"|[表图]\s*[A-Z]?\.?\d+|附录\s*[A-Z](?![A-Za-z]))"
+    r"|[表图]\s*[A-Z]?\.?\d+|附录\s*[A-Z](?![A-Za-z])|\[\d{1,3}\])"
 )
 
 
@@ -464,6 +478,13 @@ def _merge_terms_in(lines: list[str], lo: int, hi: int, drop: set[int], ops: lis
         ops.append(("std_term", f"{_clean(lines[i])}"))
 
 
+def _requirement_like(rest: str) -> bool:
+    """编号后的文字像一句要求（含情态词且长于 _UNTITLED_MIN_CHARS 字），而不是条标题。"""
+    if len(rest) <= _UNTITLED_MIN_CHARS or _TERM_TAIL_RE.match(rest) or _CODE_TAIL_RE.search(rest):
+        return False
+    return bool(_SHALL_RE.search(_NON_MODAL_RE.sub("", rest)))
+
+
 def _demote_untitled(lines: list[str], ops: list[tuple[str, str]]) -> list[str]:
     """无标题条：编号后直接是要求的标题行 → 去标题标记作正文（目次里有的，按目录定层级时会再提回标题）。"""
     for i, line in enumerate(lines):
@@ -476,7 +497,7 @@ def _demote_untitled(lines: list[str], ops: list[tuple[str, str]]) -> list[str]:
         rest = m.group("rest").strip()
         if not rest:
             continue
-        if rest[-1] in "：:。；;" or (_SHALL_RE.search(rest) and len(rest) > _UNTITLED_MIN_CHARS):
+        if rest[-1] in "：:。；;" or _requirement_like(rest):
             lines[i] = s
             ops.append(("std_clause", s[:40]))
     return lines

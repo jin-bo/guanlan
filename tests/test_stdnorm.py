@@ -221,6 +221,33 @@ def test_untitled_clause_demoted_but_titled_kept():
     assert any(k == "std_clause" for k, _ in ops)
 
 
+def test_title_words_with_ying_ke_are_not_modal():
+    """「应用」「响应」「可信」「可用性」里的「应 / 可」不是情态词；术语条目与带组件代码的条标题保持标题。"""
+    kept = [
+        "## 3.1.41 软件应用 software application",
+        "## 3.1.9 事件响应 incident response",
+        "## 6.3.1 应用保护(O.Application\\_Protection)",
+        "## 7.42 TSF 间可用性不超过既定可用性度量(FPT\\_ITA.1)",
+        "## 8.22 可测量的生命周期模型(ALC\\_LCD.2)",
+        "## 7.1.1 应急管理北斗应用终端至北斗应急综合服务系统指令上报测试",
+        "## 3.6 IT 应急风险管理 information technology emergency risk management",
+    ]
+    lines, ops = preprocess(kept)
+    assert lines == kept and not ops
+
+
+def test_requirement_clause_still_demoted_despite_title_words():
+    """漏报反例：抹掉「相应」「应用」后仍有情态词的要求句照降；「应对」「不应用于」是情态词 + 动词。"""
+    src = [
+        "## 7.7.2.1 数据库应根据保密要求采取相应的安全保密措施",
+        "## 6.2.4 系统应对重要业务数据的传输过程进行完整性校验",
+        "## 6.2.5 用于签名的密钥对不应用于加密等其他任何用途",
+        "## A.3.1.5 进行安全检测的方法应声明为 private 或 final",
+    ]
+    lines, _ops = preprocess(src)
+    assert lines == [ln[3:] for ln in src]
+
+
 def test_untitled_clause_in_toc_is_promoted_back():
     """漏报反例：目次里列出的条款即使形似无标题条，按目录定层级后仍是标题。"""
     toc = "## 目次\n\n" + "\n".join(f"- {n} 第{n}章 …… {n}" for n in range(1, 6)) + "\n- 5.1 实验室应确保: …… 5\n"
@@ -280,10 +307,22 @@ def test_non_standard_document_unchanged_by_profile():
 
 
 def test_std_struct_markers():
-    for s in ("5.2.1 实验室应", "A.3 证明", "a) 第一项", "b）第二项", "注 1：说明", "示例：", "表 1 示例", "图A.2 示意", "附录 B"):
+    for s in ("5.2.1 实验室应", "A.3 证明", "a) 第一项", "b）第二项", "注 1：说明", "示例：", "表 1 示例", "图A.2 示意", "附录 B", "[22] A Description", "[3]示例出版社"):
         assert STD_STRUCT_START_RE.match(s), s
     for s in ("规定，", "实验室应", "15 倍的"):
         assert not STD_STRUCT_START_RE.match(s), s
+
+
+def test_join_vetoed_before_reference_entry_in_standard():
+    """参考文献条目「[22] …」在页首：不把上一页末的网址行接过来（也不把网址尾挪到下一页）。"""
+    std = (
+        COVER.replace("<!-- page 1 of 6 -->", "<!-- page 1 of 2 -->")
+        + "\nNote: The model may be available as\n\nhttp://www.example.org/pub/mm003.95.pdf"
+        + "\n\n<!-- page 2 of 2 -->\n\n[22] A Description of the Appraisal Method, Version 1.1 A, March 1996."
+    )
+    res = normalize(std, title_hint="x")
+    assert "\nhttp://www.example.org/pub/mm003.95.pdf\n" in res.body
+    assert "\n[22] A Description of the Appraisal Method" in res.body
 
 
 def test_join_vetoed_for_clause_at_page_top_in_standard_only():
