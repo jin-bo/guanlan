@@ -30,6 +30,17 @@ def kb_trust(root: Path) -> TrustDecision:
     return decide(resolve_project_root(Path(root), explicit=True), mode="trusted")
 
 
+def child_trust_matches_kb(root: Path) -> bool:
+    """`agentao run --trust-project`（不带路径）信任的项目根是否就是知识库本身。
+
+    子进程按 agentao 的上找规则定项目根：库嵌在别的 git 仓库（或带项目配置的 `.agentao`）里时，
+    那是外层仓库根——不带路径的 `--trust-project` 会把用户没指定的外层仓库的 `.env`、`skills/`、
+    `.agentao/mcp.json` 一并信任。只有两者一致时才该带这个标志。"""
+    from agentao.trust import resolve_project_root
+
+    return resolve_project_root(Path(root)) == resolve_project_root(Path(root), explicit=True)
+
+
 def kb_session_env(root: Path) -> dict[str, str]:
     """知识库会话看到的环境（新字典，不写 `os.environ`）：进程环境 → `<库>/.env` → `~/.env`，no-override，
     空值视同未设。给 `agentao run` 子进程用。"""
@@ -45,4 +56,11 @@ def load_kb_env(root: Path) -> None:
     要在任何下载、建会话、读平台凭据之前调用。"""
     from agentao._env import load_env_files
 
-    load_env_files(kb_trust(root))
+    from .errors import EXIT_USAGE, GuanlanError
+
+    try:
+        load_env_files(kb_trust(root))
+    except (OSError, ValueError) as exc:  # 权限、非 UTF-8 编码等：报清楚，不在启动时抛 traceback
+        raise GuanlanError(
+            f"读不了知识库或用户目录下的 `.env`（{exc}）。确认它可读且是 UTF-8 编码。", exit_code=EXIT_USAGE
+        ) from exc

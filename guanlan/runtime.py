@@ -334,10 +334,15 @@ def _subprocess_runner(
         "reject",
         "--max-iterations",
         str(max_iterations),
-        # agentao ≥0.5.27 项目信任门：用户用 -C 指定的知识库本次即信任（不写信任记录），
-        # 否则知识库的 skills/、.agentao/mcp.json 被扣下（见 kbtrust 模块说明）
-        "--trust-project",
     ]
+    # agentao ≥0.5.27 项目信任门：用户用 -C 指定的知识库本次即信任（不写信任记录），
+    # 否则知识库的 skills/、.agentao/mcp.json 被扣下（见 kbtrust 模块说明）。
+    # 不带路径的 `--trust-project` 信任的是子进程按上找规则定的项目根：库嵌在别的 git 仓库里时那是
+    # 外层仓库，用户没指定它，故只在项目根就是库时才带（模型 key 照样由下面的 env 在父进程叠好）。
+    from .kbtrust import child_trust_matches_kb
+
+    if child_trust_matches_kb(Path(working_directory)):
+        cmd.append("--trust-project")
     for skill in skills:
         cmd += ["--skill", skill]
     if model:
@@ -347,6 +352,17 @@ def _subprocess_runner(
 
     # 一键入库准备阶段的目录审校在 stop_scope 内跑（#173）：同样放进新会话，「停止」时才能整组结束。
     new_session = new_session or stopscope.current() is not None
+    try:
+        child_env = envelope_child_env(Path(working_directory))
+    except (OSError, ValueError) as exc:
+        # 知识库或 `~/.env` 读不了（权限、非 UTF-8 编码等）：归一为运行时错误，不抛 traceback、
+        # 也不混进下面「agentao 不在 PATH」那条提示。
+        return AgentRunResult(
+            False,
+            f"读不了知识库或用户目录下的 `.env`（{exc}）。确认它可读且是 UTF-8 编码。",
+            error_type="runtime_error",
+            raw=None,
+        )
     try:
         # capture_output 仍把子进程 stdout（JSON 信封）缓冲到结束；心跳是父进程旁路打到 stderr，
         # 二者互不干扰——既保住信封解析，又在交互式终端给出「还活着」的进展信号。
@@ -367,7 +383,7 @@ def _subprocess_runner(
                 input=run_spec_text(prompt, instructions),
                 # 显式传 env（不再裸继承）：剔除毒空 `*_API_KEY`（见 scrubbed_environ）+ 钉死子端
                 # std 流编码（见 envelope_child_env），其余逐项照传。
-                env=envelope_child_env(Path(working_directory)),
+                env=child_env,
                 start_new_session=new_session,
                 # Windows 上 start_new_session 不生效（控制台 Ctrl+C 会送到同一控制台的全部进程）：
                 # 改用新进程组，子进程收不到 CTRL_C_EVENT，「第一次 Ctrl+C = 本篇后暂停」才成立。
