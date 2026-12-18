@@ -736,6 +736,21 @@ def test_norm_keeps_non_html_angle_text():
     assert norm("写作 &lt;p&gt; 的字样") == "写作p的字样"  # 实体解出的是正文字样，不当标签删
 
 
+def test_norm_strips_page_anchors():
+    assert norm("阻止非授权管理员危害系统,<!-- page 13 of 16 -->保护产品的正常运行") == norm("阻止非授权管理员危害系统,保护产品的正常运行")
+    assert norm("甲<!-- page 3 -->乙<!-- page 4 (no text) -->丙") == "甲乙丙"
+    assert norm("甲<!-- 注释 -->乙") != "甲乙"  # 只认分页锚点，别的注释不动
+
+
+def test_quote_across_page_anchor_passes(tmp_path):
+    """一键入库的 raw 跨页接句后锚点夹在句中：逐字引语不因此判 altered（某实际库 strict 里 10 条全是这种）。"""
+    raw = "前言。基本级为通过简单的管理员标识和鉴别来限制访问,阻止非授权管理员危害系统,<!-- page 13 of 16 -->保护产品的正常运行。\n"
+    q = "通过简单的管理员标识和鉴别来限制访问,阻止非授权管理员危害系统,保护产品的正常运行。"
+    kb = _kb(tmp_path, {"raw/a.md": raw}, {"sources/a.md": _src("raw/a.md", f"基本级要求“{q}”")})
+    r = run_quotes(kb)
+    assert r.findings == [] and r.counts.get("passed") == 1
+
+
 def test_segments_split_on_hellip_entity():
     assert segments("甲乙丙&hellip;丁戊己") == ["甲乙丙", "丁戊己"]
 

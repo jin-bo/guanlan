@@ -118,6 +118,10 @@ _HTML_TAGS = (
     "tbody|td|tfoot|th|thead|tr|tt|u|ul|wbr"
 )
 _HTML_TAG_RE = re.compile(rf"</?(?:{_HTML_TAGS})(?:\s+[A-Za-z][^<>\n]*)?\s*/?>", re.IGNORECASE)
+# 分页锚点（`<!-- page 13 of 16 -->`、pypdf 的 `<!-- page 3 -->` / `<!-- page 3 (no text) -->`，格式同
+# `normalize.PAGE_ANCHOR_RE`）：一键入库的 raw 保留它们，跨页接句后还会夹在句中。不剥则删标点后剩下
+# `page13of16` 拼进正文，跨页的逐字引语一律判 altered 且计入 strict。只认这一种注释，别的注释照旧。
+_PAGE_ANCHOR_RE = re.compile(r"<!--\s*page\s+\d+(?:\s+of\s+\d+)?(?:\s*\([^)]*\))?\s*-->", re.IGNORECASE)
 _PUNCT_RE = re.compile(r"[\W_]+", re.UNICODE)
 # 切分在 norm()（含 NFKC）之前，故 `⋯`（部分输入法的省略号）与全角 `．．．` 须显式列出，否则被当标点删掉、
 # 片段被拼成一段，原文里不相连的两句引语就判成 altered（且计入 strict）。
@@ -126,10 +130,10 @@ _ELLIPSIS_RE = re.compile(r"……|…|⋯+|\.{3,}|．{3,}|·{3,}|。{3,}|&helli
 
 
 def norm(text: str) -> str:
-    """两侧共用的归一（§3.2 第 2 步）：剥 HTML 标签、解码实体 → 去上标 → NFKC → 链接取显示文本（`[[…]]` 与
+    """两侧共用的归一（§3.2 第 2 步）：剥分页锚点与 HTML 标签、解码实体 → 去上标 → NFKC → 链接取显示文本（`[[…]]` 与
     Markdown `[文字](url)`）→ 去脚注编号 → 去 `(未验证)` → 删标点空白。"""
     # 实体在剥标签之后解码：`&lt;p&gt;` 是正文里写出来的字样，不当标签删。`&amp;` 等不解码会剩下字母 `amp`。
-    text = html.unescape(_HTML_TAG_RE.sub(" ", text))
+    text = html.unescape(_HTML_TAG_RE.sub(" ", _PAGE_ANCHOR_RE.sub(" ", text)))
     text = unicodedata.normalize("NFKC", _SUPERSCRIPT_RE.sub("", text))
     # `[[x|y]]` 取 `y`；`[[x#小节]]` 取 `x`（锚点不是措辞，不去掉就会被拼进正文）。`**`/`__` 强调由末步删标点一并去掉。
     text = _LINK_RE.sub(lambda m: m.group(2) if m.group(2) is not None else m.group(1).split("#", 1)[0], text)
