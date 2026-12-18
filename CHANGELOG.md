@@ -3,6 +3,12 @@
 本项目所有显著变更记录于此。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。版本号单一来源为 `guanlan/__init__.py`。
 
+## [Unreleased]
+
+### 修复
+
+- **`quotes` 不再因 raw 句中的分页锚点误判跨页引语**（`guanlan/quotes.py`）：一键入库的 raw 保留 `<!-- page 13 of 16 -->` 这类分页锚点，跨页接句后它夹在句中；归一时删标点只剩 `page13of16` 拼进正文，跨页的逐字引语一律判 `altered` 并计入 `--strict`。现在比对前先剥分页锚点（mineru 的 `page N of M` 与 pypdf 的 `page N` / `page N (no text)`），别的 HTML 注释照旧。某实际库 strict 中有 5 条是这种误判。
+
 ## [0.1.46] - 2026-12-18
 
 ### 变更
