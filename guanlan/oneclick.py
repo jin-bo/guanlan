@@ -46,6 +46,7 @@ from .imageio import (
 )
 from .kblock import KBLockBusy, acquire, describe_holder, inside_write_run, read_holder
 from .normalize import normalize
+from .stdcheck import check_text, describe_counts, merge_counts, task_summary
 from .pages import load_page, split_frontmatter
 from .paths import require_kb_root
 from .provenance import parse_digest_value
@@ -999,7 +1000,7 @@ def scan_dir(folder: Path) -> tuple[list[Path], list[str]]:
 
 
 # 逐份准备后归并进 `docs[i]` 的字段（准备期字段；逐份预检不存，统一由 `precheck` 现算）
-_DOC_KEYS = ("upload_sha256", "split", "source_url", "title", "pages", "chars", "normalized", "warnings")
+_DOC_KEYS = ("upload_sha256", "split", "source_url", "title", "pages", "chars", "normalized", "warnings", "stdcheck")
 _DOC_STAGES = ("parse", "normalize", "split")
 
 
@@ -1131,6 +1132,12 @@ def _prepare_doc(
     # 也看得到已准备那几份的合计；准备结束后不再变
     task["normalized"] = _normalized_total(task)
     task["warnings"] = [w for d in task["docs"] for w in d.get("warnings") or []]
+    # 结构体检：顶层只放合计计数，明细留在各份 `docs[i].stdcheck`
+    sc = merge_counts([d.get("stdcheck") for d in task["docs"]])
+    if sc:
+        task["stdcheck"] = {"counts": sc}
+    else:
+        task.pop("stdcheck", None)
     if not dry_run:
         save_task(root, task)
 
@@ -1273,6 +1280,13 @@ def _prepare_steps(
     task["pages"] = norm.pages
     task["chars"] = norm.chars
     task["normalized"] = dict(s)
+    # 标准结构体检（P4.30.3 §4）：只报告、不改，计数与明细进任务清单、不进 raw；行号按整理稿整个文件计
+    if s.get("profile") == "standard":
+        task["stdcheck"] = task_summary(check_text(norm.text), f"workspace/parsed/{sample}.md")
+        if task["stdcheck"]["counts"]:
+            log(f"  结构体检（只报告，须对照原件）：{describe_counts(task['stdcheck']['counts'])}；明细见任务清单 stdcheck")
+    else:
+        task.pop("stdcheck", None)
     stop_check()
 
     # ③④ 拆分 + 目录索引
@@ -1732,6 +1746,9 @@ def summary_lines(task: dict, *, detail: bool = False, root: Path | None = None)
                 f"  整理：页眉页脚 {s.get('headers_removed', 0)}、页码 {s.get('page_numbers_removed', 0)}、"
                 f"水印 {s.get('watermarks_removed', 0)}、接句 {s.get('sentences_joined', 0)}"
             )
+        sc = (task.get("stdcheck") or {}).get("counts")
+        if sc:
+            lines.append(f"  结构体检（只报告，须对照原件）：{describe_counts(sc)}")
         warnings = task.get("warnings") or []
         if warnings:
             lines.append(f"  图片：{len(warnings)} 处引用找不到，原样保留")
@@ -1894,7 +1911,7 @@ def _receipt(task: dict, json_output: bool, *, root: Path | None = None) -> None
     if json_output:
         keep = (
             "task_id", "kind", "ingest_mode", "state", "reason", "upload", "sample", "split", "docs", "skipped",
-            "precheck", "normalized", "warnings", "estimate_seconds", "estimate_flash_seconds", "links_before", "links_after",
+            "precheck", "normalized", "stdcheck", "warnings", "estimate_seconds", "estimate_flash_seconds", "links_before", "links_after",
         )
         out = {k: task.get(k) for k in keep if k in task}
         out["items"] = [
