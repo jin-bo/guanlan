@@ -32,6 +32,7 @@ def probe(pgid: int) -> str:
         return UNKNOWN
     if not isinstance(pgid, int) or isinstance(pgid, bool) or pgid <= 1:
         return UNKNOWN  # 0 / 1 / 负数是「本组」「全部进程」之类的特殊含义，不能拿来探测
+    _reap_group(pgid)
     try:
         os.killpg(pgid, 0)
     except ProcessLookupError:
@@ -41,6 +42,30 @@ def probe(pgid: int) -> str:
     except OSError:
         return UNKNOWN
     return ALIVE
+
+
+def _reap_group(pgid: int) -> None:
+    """收掉组里已退出、且是本进程子进程的僵尸（不阻塞）。
+
+    本进程是 PID 1（容器里不带 init 直接跑 `guanlan web`）时，被整组 SIGKILL 的孙进程会过继给本进程；
+    没人收尸，它们一直是僵尸，`killpg(pgid, 0)` 对僵尸照样成功——组永远判「存活」、写入阻止解除不了。
+    只收 `pgid` 组里的：Agentao 主进程已由 `Popen` 收过，组里不会有本进程别的子进程。
+
+    只在本进程是 PID 1 时做：别处孤儿由 init / launchd 收尸，不需要；而记下的组号若恰被本进程另一个仍在等的子进程组
+    复用，替它收尸会让那边 `Popen.wait()` 拿不到真实退出码（ECHILD 被当成 0）。"""
+    if os.getpid() != 1:
+        return
+    waitpid = getattr(os, "waitpid", None)
+    wnohang = getattr(os, "WNOHANG", None)
+    if waitpid is None or wnohang is None:  # pragma: no cover
+        return
+    for _ in range(1024):  # 上限：防御性，组里不会有这么多僵尸
+        try:
+            pid, _status = waitpid(-pgid, wnohang)
+        except (ChildProcessError, OSError):
+            return  # 组里没有本进程的子进程
+        if pid == 0:
+            return  # 有子进程但都还在跑
 
 
 def wait_gone(pgid: int, timeout: float | None = None) -> bool:

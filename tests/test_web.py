@@ -4643,6 +4643,25 @@ def test_writable_turn_refused_while_write_blocked(chat_env) -> None:
     assert "waiting_for_task" not in _frame_kinds(frames) and "token" not in _frame_kinds(frames)
 
 
+def test_refused_turn_keeps_other_writable_turn_count(chat_env) -> None:
+    """被写入阻止拒掉的可写 turn 不能把别的活跃可写 turn 的计数减掉（否则层③ 423 失效、出现两个写者）。"""
+    from guanlan.web.conversation import WriteBlockedError
+
+    app, kb, captured = _writable_app(chat_env)
+    with TestClient(app) as client:
+        _, done, _ = _chat(client, "建会话")
+        conv = app.state.conversations.get(done["conversation_id"])
+        gate = app.state.write_gate
+        gate.enter_writable()  # 另一个可写 turn 正在跑（等锁或在写）
+        gate.write_blocked = lambda: True
+        try:
+            with pytest.raises(WriteBlockedError):
+                client.portal.call(conv.turn, "写点东西", lambda *a: None)
+            assert gate.active_writable_turns == 1
+        finally:
+            gate.exit_writable()
+
+
 def test_write_block_arising_while_waiting_for_lock(chat_env) -> None:
     """等写锁期间出现写入阻止（前一个后台任务留下残留进程）：拿到锁也不写，锁随即归还。"""
     app, kb, captured = _writable_app(chat_env)

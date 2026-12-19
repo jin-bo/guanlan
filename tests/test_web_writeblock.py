@@ -252,3 +252,53 @@ def test_frontend_wired() -> None:
     js = (STATIC_DIR / "tasks.js").read_text(encoding="utf-8")
     assert "/api/tasks/write-block/" in js and "data.write_blocked" in js
     assert "task.block.confirm2" in js  # 解除要二次确认
+
+
+def test_hold_rechecks_after_release_race() -> None:
+    """worker 判定「被阻止」之后、扣进表之前恰好解除（resume_held 已清过表）：扣进表后复查，作业放回、照常执行。"""
+    from guanlan.web.jobs import JobQueue
+
+    calls = [0]
+
+    def blocked() -> bool:  # 第一次（worker 判定）为真，之后（复查）已解除
+        calls[0] += 1
+        return calls[0] == 1
+
+    q = JobQueue(write_lock=threading.Lock(), blocked=blocked)
+    ran = threading.Event()
+    job_id = q.enqueue("ingest", lambda emit: ran.set() or 0, task_id="20261101-100000-ingest-aaaa")
+    assert ran.wait(3), "扣住的作业在解除后没被放回"
+    q.get_job(job_id).done_event.wait(3)
+    assert q.get_job(job_id).exit_code == 0
+
+
+def test_cancel_racing_hold_is_not_lost() -> None:
+    """取消落在「判定被阻止」与「扣进表」之间（cancel_task 找表时作业还不在表里）：扣进表后复查到取消，放回并按取消收尾。"""
+    from guanlan.web.jobs import JobQueue
+
+    q: JobQueue | None = None
+    tid = "20261101-100000-ingest-aaaa"
+
+    def blocked() -> bool:
+        assert q is not None
+        q.cancel_task(tid)  # 此刻作业已出队、还没扣进表
+        return True
+
+    q = JobQueue(write_lock=threading.Lock(), blocked=blocked)
+    ran = threading.Event()
+    job_id = q.enqueue("ingest", lambda emit: ran.set() or 0, task_id=tid)
+    job = q.get_job(job_id)
+    assert job.done_event.wait(3), "被取消的作业一直扣在表里"
+    assert job.cancelled and not ran.is_set()
+
+
+def test_blocking_task_record_cannot_be_deleted(kb, group) -> None:
+    """信封里的组号是重启后再探测的唯一依据：阻止未解除前不许删这条记录（没有前像也一样）。"""
+    _write_env(kb, TID, state="interrupted")
+    _set_pgid(kb, TID, group.pid)
+    with TestClient(create_app(kb)) as client:
+        r = client.delete(f"/api/tasks/{TID}")
+        assert r.status_code == 409 and "进程组" in r.json()["detail"]
+        _kill(group.pid, group)
+        assert client.post("/api/tasks/write-block/recheck").json()["write_blocked"] is None
+        assert client.delete(f"/api/tasks/{TID}").status_code == 200

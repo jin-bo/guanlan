@@ -135,3 +135,15 @@ def test_hook_spawn_failure_clears_record():
 def test_no_hook_unchanged():
     assert stopscope.current_hook() is None
     assert _run("print(1)").stdout.strip() == "1"
+
+
+def test_reap_own_zombies_only_as_pid1(monkeypatch):
+    """容器里 `guanlan web` 是 PID 1 时，被整组结束的孙进程过继给它、成了没人收的僵尸：探测前先收掉，组才判得出已退出。
+    不是 PID 1 时不收（孤儿归 init 管）。"""
+    proc = subprocess.Popen(SLEEPER, start_new_session=True)
+    os.killpg(proc.pid, signal.SIGKILL)
+    time.sleep(0.2)  # 已退出、未收尸：本测试进程的僵尸子进程
+    assert pgroup.probe(proc.pid) == pgroup.ALIVE  # 僵尸照样算组员（Linux 成功、macOS 报 EPERM）
+    monkeypatch.setattr(pgroup.os, "getpid", lambda: 1)
+    assert pgroup.probe(proc.pid) == pgroup.GONE
+    proc.wait()  # 已被收过：ECHILD 由 subprocess 吞掉

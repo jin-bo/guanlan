@@ -920,12 +920,13 @@ class Conversation:
 
                 self._emit = thread_safe_emit
                 if guarded:
-                    # P4.33 §4.6：后台残留进程未确认退出 → 不进可写区、不等写锁，直接以错误帧结束。
-                    if self._write_gate is not None and self._write_gate.is_write_blocked():
-                        raise WriteBlockedError(_WRITE_BLOCKED_TURN)
                     # 层③（决策P4.5-10）：进可写区，宿主写端点这段内一律 423（兜 shell curl 旁路）。
                     if self._write_gate is not None:
                         self._write_gate.enter_writable()
+                        # P4.33 §4.6：后台残留进程未确认退出 → 不等写锁，直接以错误帧结束。放在 enter_writable 之后：
+                        # finally 无条件 exit_writable，先抛会把别的活跃可写 turn 的计数减掉、让层③ 失效。
+                        if self._write_gate.is_write_blocked():
+                            raise WriteBlockedError(_WRITE_BLOCKED_TURN)
                         # 单写者写锁（决策P4.5-6）：**异步**取阻塞锁，绝不在事件循环线程直接 acquire
                         # 阻塞（否则 read-only turn / job 轮询 / UI 全卡死）。锁序：已持 self.lock。
                         # 持有标志经 acquire_thunk 在线程函数内置位（见 lock_held 注释），不依赖 await

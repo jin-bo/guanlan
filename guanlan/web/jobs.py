@@ -499,6 +499,21 @@ class JobQueue:
         """写入阻止解除（P4.33 §4.6）：把扣住与停放着的作业一起按原顺序放回队列。"""
         self._release_parked()
 
+    def _hold(self, item: tuple) -> None:
+        """写入阻止期间扣住任务作业（与停放同一张表，不设定时器）。
+
+        放进表之后再查一次取消与阻止：判定「被阻止」与放进表之间，`resume_held` 可能已清过表、`cancel_task` 可能
+        已找过表——不复查，这个作业就会一直扣在表里。不在 `self._lock` 内调 `_is_blocked`：TaskStore 持自己的锁
+        调 `enqueue`，反过来取锁会死锁。"""
+        seq = int(item[0].id)
+        with self._lock:
+            self._parked[seq] = item
+        if item[0].cancel_requested or not self._is_blocked():
+            with self._lock:
+                again = self._parked.pop(seq, None)
+                if again is not None:
+                    self._put(again)
+
     def _is_blocked(self) -> bool:
         if self._blocked is None:
             return False
@@ -532,8 +547,7 @@ class JobQueue:
             if not job.cancel_requested and self._is_blocked():
                 if job.task_id is not None:
                     # 任务作业扣住不丢：信封仍是 queued，解除阻止时放回；期间照样可以取消（cancel_task 会放回它）。
-                    with self._lock:
-                        self._parked[int(job.id)] = item
+                    self._hold(item)
                     continue
                 blocked_error = WRITE_BLOCKED_MSG
             if blocked_error is not None:
@@ -560,7 +574,7 @@ class JobQueue:
                     if job.task_id is not None:
                         with self._lock:
                             job.started = False
-                            self._parked[int(job.id)] = item
+                        self._hold(item)
                         continue
                     blocked_error = WRITE_BLOCKED_MSG
             else:

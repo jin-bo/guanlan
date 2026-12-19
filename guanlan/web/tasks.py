@@ -503,6 +503,9 @@ class TaskStore:
                 raise TaskStateError(f"任务当前状态为 {env.get('state')}，不能删除记录。")
             if self._has_preimage(env):
                 raise TaskStateError("任务还有未处理的前像，先选择「回滚」或「保留现状」。")
+            if task_id in self._blocks:
+                # §4.6：信封里的组号是重启后再探测的唯一依据，删了它下次启动就不再阻止。
+                raise TaskStateError("任务的 Agent 进程组还没确认退出，先在页面顶部「重新检测」或解除阻止。")
             self._remove_locked(task_id)
 
     def discard(self, task_id: str) -> None:
