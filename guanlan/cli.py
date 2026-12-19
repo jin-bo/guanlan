@@ -456,6 +456,23 @@ def _cmd_conflicts(args: argparse.Namespace) -> int:
     return conflicts_entrypoint(args.dir, json_output=args.json)
 
 
+def _cmd_stdcheck(args: argparse.Namespace) -> int:
+    from .stdcheck import stdcheck_entrypoint
+
+    return stdcheck_entrypoint(args.dir, json_output=args.json)
+
+
+def _add_stdcheck_parser(sub, dir_parent) -> None:
+    # stdcheck（P4.30.3 三期 D）：标准 raw 的结构体检——章条编号、「式中」符号、图片公式；零 LLM、只读、只报告。
+    p = sub.add_parser(
+        "stdcheck",
+        parents=[dir_parent],
+        help="标准 raw 结构体检：章条编号、「式中」符号、图片公式（零 LLM，只读，只报告；须对照原件判断）",
+    )
+    p.add_argument("--json", action="store_true", help="输出 JSON 契约")
+    p.set_defaults(func=_cmd_stdcheck)
+
+
 def _add_conflicts_parser(sub, dir_parent) -> None:
     # conflicts：零 LLM 冲突清单——读各页「资料冲突与待核」节，只认约定格式；只读、建议非门禁。
     p = sub.add_parser(
@@ -1059,6 +1076,7 @@ _SUBCOMMAND_BUILDERS = (
     _add_lint_parser,
     _add_quotes_parser,
     _add_conflicts_parser,
+    _add_stdcheck_parser,
     _add_graph_parser,
     _add_heal_parser,
     _add_audit_parser,
