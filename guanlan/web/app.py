@@ -86,7 +86,16 @@ from .helpers import (
 )
 from .jobs import Job, JobQueue, WriteGate
 from .deepcheck import DeepCheck
-from .tasks import DELETABLE_STATES, NO_PREIMAGE_KINDS, PENDING_STATES, TaskLimitError, TaskStateError, TaskStore
+from .tasks import (
+    DELETABLE_STATES,
+    NO_PREIMAGE_KINDS,
+    PENDING_STATES,
+    WRITE_BLOCKED_HINT,
+    TaskLimitError,
+    TaskStateError,
+    TaskStore,
+    WriteBlockedError,
+)
 
 # 整模块导入（不 from-import 具体函数）：端点内经 `mcpdiag.<fn>` 取属性，测试可 monkeypatch
 # 单飞/慢检查而不必真起上游进程。模块本身零 mcp SDK 依赖（只导 agentao.mcp.config）。
@@ -506,13 +515,17 @@ def create_app(
         try:
             tasks = TaskStore(root, summarize=_job_result_dict)
             tasks.recover()
+            # §4.6：上次留下的 Agent 进程组还在（或判定不了）→ 本进程内阻止一切新的写执行，直到用户确认。
+            tasks.probe_residuals()
         except (OSError, RuntimeError):  # RuntimeError：确定不了家目录（前像放 ~/.guanlan/jobs/）
             tasks = None  # 端点退化：列表为空、详情 404，提交照常入队（_submit_task 不建信封）
         if tasks is not None:
             write_gate.describe_writer = tasks.running_brief
+            write_gate.write_blocked = tasks.write_blocked
     app.state.tasks = tasks
     jobs = JobQueue(
         observer=tasks,
+        blocked=tasks.write_blocked if tasks is not None else None,
         write_lock=write_gate.write_lock,
         on_job_done=lambda kind: (
             write_gate.bump_wiki_generation()
@@ -521,6 +534,8 @@ def create_app(
         ),
     )
     app.state.jobs = jobs
+    if tasks is not None:
+        tasks.on_unblock = jobs.resume_held  # 写入阻止解除：扣住的任务作业按原顺序放回
     # P5.1 检索长驻缓存（决策P5.1-2）：进程内、不落盘、按 (mtime_ns,size) 增量失效；`/api/search`
     # 与 chat 的 `guanlan_search` 工具**共吃这一个**实例（§3.1），同一进程多次搜索不重读全库。重启
     # 即空、首搜按需重建；删除页由 CorpusCache.corpus() 的 stale 剪枝处理。不改 P5.0「无盘上派生」承诺。
@@ -603,7 +618,7 @@ def create_app(
             }
         return info
 
-    def _reject_if_writable_active(exclude_id: str | None = None) -> None:
+    def _reject_if_writable_active(exclude_id: str | None = None, *, blocked_ok: bool = False) -> None:
         """层③ 时序互斥（决策P4.5-10）：可写 turn 活跃期间宿主写端点一律 `423 Locked`。
 
         兜「shell `curl http://127.0.0.1/api/raw` 让宿主替 agent 写 `raw/`」的旁路——curl 在可写
@@ -616,6 +631,10 @@ def create_app(
         的 goal 轮间会话 B 能起第二个可写 goal、二者争 `write_lock`。`exclude_id` 让「驱动本会话自己的
         goal」不被自己拦（只读 goal 不持写锁、不在此列）。
         """
+        # P4.33 §4.6 写入阻止：残留 Agent 进程组未确认退出前，宿主写端点一律 423。`blocked_ok`：本身不写库的
+        # 会话设置（姿态 / 画像 / 模型）照常可改——切成只读正是阻止期间该做的。
+        if not blocked_ok and tasks is not None and tasks.write_blocked():
+            raise HTTPException(status_code=423, detail=WRITE_BLOCKED_HINT)
         if write_gate.active_writable_turns > 0 or conversations.has_active_writable_goal(
             exclude_id
         ):
@@ -1349,7 +1368,7 @@ def create_app(
     @_writer_only(app.get("/api/tasks"))
     async def tasks_list() -> dict:
         if tasks is None:  # 启动时 workspace 读写不了：没有任务记录可列
-            return {"attention": [], "active": [], "recent": []}
+            return {"attention": [], "active": [], "recent": [], "write_blocked": None}
         return await anyio.to_thread.run_sync(tasks.list_view)
 
     # 单个任务详情 + 日志增量（`log_after` = 上次拿到的字节偏移）。前端对「本地还在跟踪、却已不在列表里」的
@@ -1394,7 +1413,7 @@ def create_app(
         raise HTTPException(status_code=409, detail=f"任务当前状态为 {now['state']}，不能取消。")
 
     # P4.33 T2：中断 / 回滚失败的任务——回滚到任务开始前（作为写作业入队，持写锁），或保留现状（删前像）。
-    # 残留 Agent 进程的自动探测（§4.6）暂缓：前端确认框提示用户先自查。回滚是写，受层③ 423。
+    # 残留 Agent 进程组未确认退出（§4.6 写入阻止）时两者都 423：回滚会被残留进程的后续写入破坏。回滚是写，受层③ 423。
     @_writer_only(app.post("/api/tasks/{task_id}/rollback"))
     async def task_rollback(task_id: str) -> dict:
         _reject_if_writable_active()  # 层③：可写 turn 活跃 → 423
@@ -1408,6 +1427,8 @@ def create_app(
         _reject_if_writable_active()
         try:
             tasks.start_rollback(task_id, _enqueue)
+        except WriteBlockedError as exc:
+            raise HTTPException(status_code=423, detail=str(exc)) from None
         except TaskStateError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from None
         return {"task_id": task_id, "state": "rolling_back"}
@@ -1417,9 +1438,26 @@ def create_app(
         await anyio.to_thread.run_sync(_envelope_or_404, task_id)
         try:
             await anyio.to_thread.run_sync(tasks.abandon, task_id)
+        except WriteBlockedError as exc:
+            raise HTTPException(status_code=423, detail=str(exc)) from None
         except TaskStateError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from None
         return {"task_id": task_id, "state": "abandoned"}
+
+    # P4.33 §4.6 写入阻止的解除：重新探测（已退出则自动解除）；或用户确认后直接解除（组号被无关进程复用、
+    # 「spawning」、平台探测不了时）。不提供「结束该进程组」：组号可能已被复用，误杀代价高。
+    # 两者都返回此后的阻止状态（None = 已解除），与 `/api/tasks` 的 `write_blocked` 同形。
+    @_writer_only(app.post("/api/tasks/write-block/recheck"))
+    async def task_block_recheck() -> dict:
+        if tasks is None:
+            return {"write_blocked": None}
+        return {"write_blocked": await anyio.to_thread.run_sync(tasks.recheck_block)}
+
+    @_writer_only(app.post("/api/tasks/write-block/release"))
+    async def task_block_release() -> dict:
+        if tasks is not None:
+            await anyio.to_thread.run_sync(tasks.release_block)
+        return {"write_blocked": None}
 
     # 重试：按信封里存的参数新建一个任务（新 id，`retry_of` 指回原任务）。是一次新的提交，受层③ 423。
     @_writer_only(app.post("/api/tasks/{task_id}/retry"))
@@ -1949,7 +1987,7 @@ def create_app(
         # 层③ 自死锁修复（评审 P2，与 /graph 同口径）：可写 turn 全程持 conv.lock，若 agent 在
         # turn 内 `curl /api/chat/{id}/mode`，本端点会等同一把 conv.lock —— 而 turn 又在等这条 HTTP
         # 响应，互相空等、turn 永不收尾、计数/写锁永不释放。故取 conv.lock **前**先按层③ 拒。
-        _reject_if_writable_active()
+        _reject_if_writable_active(blocked_ok=True)
         try:
             async with conv.lock:  # 与在飞 turn 串行（持锁翻两点置位）
                 new_mode = conv.set_mode(body.mode)
@@ -1970,7 +2008,7 @@ def create_app(
                     status_code=409, detail="会话未激活，先续聊一轮恢复再开关画像。"
                 )
             raise HTTPException(status_code=404, detail=f"未知会话：{conversation_id}")
-        _reject_if_writable_active()
+        _reject_if_writable_active(blocked_ok=True)
         try:
             async with conv.lock:
                 return conv.set_profile_enabled(body.enabled)
@@ -1990,7 +2028,7 @@ def create_app(
                     status_code=409, detail="会话未激活，先续聊一轮恢复再切模型。"
                 )
             raise HTTPException(status_code=404, detail=f"未知会话：{conversation_id}")
-        _reject_if_writable_active()  # 层③ 自死锁修复，同 /mode
+        _reject_if_writable_active(blocked_ok=True)  # 层③ 自死锁修复，同 /mode
         try:
             async with conv.lock:
                 return conv.set_model(body.model)

@@ -197,7 +197,7 @@ def test_recover_marks_dead_owner_tasks(kb) -> None:
     with TestClient(create_app(kb)) as client:
         listing = client.get("/api/tasks").json()
 
-    by_id = {r["id"]: r for g in listing.values() for r in g}
+    by_id = {r["id"]: r for k in ("attention", "active", "recent") for r in listing[k]}
     assert by_id["20261101-100000-ingest-aaaa"]["state"] == "interrupted"
     assert by_id["20261101-100000-ingest-aaaa"]["group"] == "attention"
     assert by_id["20261101-100001-heal-bbbb"]["state"] == "cancelled"  # 未开始：不自动重排
@@ -212,7 +212,7 @@ def test_recover_same_pid_previous_boot(kb) -> None:
     _write_env(kb, "20261101-100000-ingest-aaaa", state="running", finished=None, owner_pid=os.getpid(), owner_boot="old")
     with TestClient(create_app(kb)) as client:
         listing = client.get("/api/tasks").json()
-    by_id = {r["id"]: r for g in listing.values() for r in g}
+    by_id = {r["id"]: r for k in ("attention", "active", "recent") for r in listing[k]}
     assert by_id["20261101-100000-ingest-aaaa"]["state"] == "interrupted"
 
 
@@ -364,7 +364,7 @@ def test_task_store_constructor_failure_degrades(kb, monkeypatch) -> None:
     target = _put_raw(kb)
     runner = make_runner(lambda root: _ingest_writes(root, "wiki/concepts/New.md"))
     with TestClient(create_app(kb, runner=runner)) as client:
-        assert client.get("/api/tasks").json() == {"attention": [], "active": [], "recent": []}
+        assert client.get("/api/tasks").json() == {"attention": [], "active": [], "recent": [], "write_blocked": None}
         assert client.get("/api/tasks/20261101-100000-ingest-abcd").status_code == 404
         resp = client.post("/api/ingest", json={"target": target}).json()
         assert resp["task_id"] is None and resp["job_id"]
@@ -387,7 +387,7 @@ def test_writable_turn_starting_during_create_still_gets_423(kb, monkeypatch) ->
             assert client.post("/api/ingest", json={"target": target}).status_code == 423
         finally:
             app.state.write_gate.exit_writable()
-        assert client.get("/api/tasks").json() == {"attention": [], "active": [], "recent": []}
+        assert client.get("/api/tasks").json() == {"attention": [], "active": [], "recent": [], "write_blocked": None}
     assert not list(jobs_dir(kb).glob("*.json"))
 
 

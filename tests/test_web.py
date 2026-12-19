@@ -4626,6 +4626,48 @@ def test_writable_turn_no_wait_frame_when_lock_free(chat_env) -> None:
     assert "done" in _frame_kinds(frames)
 
 
+def test_writable_turn_refused_while_write_blocked(chat_env) -> None:
+    """P4.33 §4.6：写入阻止期间可写 turn 不进可写区、不等写锁，直接以错误帧结束；只读不受影响。"""
+    app, kb, captured = _writable_app(chat_env)
+    with TestClient(app) as client:
+        gate = app.state.write_gate
+        gate.write_blocked = lambda: True
+        gate.write_lock.acquire()  # 写锁被占也不等：若进入取锁，本轮会卡住
+        try:
+            frames = _chat_interactive(client, "写点东西")
+        finally:
+            gate.write_lock.release()
+        assert gate.active_writable_turns == 0
+    errors = [p for e, p in frames if e == "error"]
+    assert errors and "残留进程" in errors[0]["message"]
+    assert "waiting_for_task" not in _frame_kinds(frames) and "token" not in _frame_kinds(frames)
+
+
+def test_write_block_arising_while_waiting_for_lock(chat_env) -> None:
+    """等写锁期间出现写入阻止（前一个后台任务留下残留进程）：拿到锁也不写，锁随即归还。"""
+    app, kb, captured = _writable_app(chat_env)
+    blocked = [False]
+    with TestClient(app) as client:
+        gate = app.state.write_gate
+        gate.write_blocked = lambda: blocked[0]
+        gate.write_lock.acquire()
+        frames: list = []
+        try:
+            th = _stream_frames_in_thread(client, {"message": "写点东西"}, frames)
+            th.join(timeout=0.5)
+            assert th.is_alive()
+            blocked[0] = True
+        finally:
+            gate.write_lock.release()
+        th.join(timeout=5)
+        assert not th.is_alive()
+        assert gate.write_lock.acquire(blocking=False)  # 本轮没把锁留在手里
+        gate.write_lock.release()
+        assert gate.active_writable_turns == 0
+    errors = [p for e, p in frames if e == "error"]
+    assert errors and "残留进程" in errors[0]["message"] and "token" not in [e for e, _ in frames]
+
+
 def test_stop_while_waiting_takes_effect_after_lock(chat_env) -> None:
     """等写锁期间点停止：只记待停，取得写锁后才以 stopped 收尾（P4.33 §5 如实说明的行为）。"""
     app, kb, captured = _writable_app(chat_env)

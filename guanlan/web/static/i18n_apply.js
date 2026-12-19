@@ -33,6 +33,7 @@ function rerenderDynamic() {
   setChatSending(chatStreaming);
   // 后台任务中心（P4.33）：徽标 tooltip + 开着的抽屉按当前语言重画（吃缓存，不重拉）。
   renderTaskBadge();
+  if (typeof renderWriteBlockBanner === "function") renderWriteBlockBanner();
   if (taskDrawerOpen()) renderTaskDrawer();
 }
 

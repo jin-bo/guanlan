@@ -13,8 +13,11 @@
 - 前像与回滚（T2 第二部分，§4.3–4.5）：`guarded()` 包住任务作业——取得写锁后先拍前像、再在 `stop_scope` 里跑 Agent；
   运行中取消即整组结束子进程、按前像回滚。前像放在**库外**（`preimage_base()`），不让 Agent 在库里搜到旧页副本；
   前像清单的摘要记在内存与信封里，回滚前先核摘要、再逐文件核哈希，对不上就不动 `wiki/`、记 `rollback_failed`。
-  中断任务由用户选「回滚」（作为写作业入队）或「保留现状」（删前像）。**残留进程探测（§4.6）暂缓**：回滚前确认
-  没有残留的 Agent 进程是用户的事，界面上写明。
+  中断任务由用户选「回滚」（作为写作业入队）或「保留现状」（删前像）。
+- 残留进程（§4.6，决策 D10/D11）：任务作业里每次起 Agentao 子进程前后，`_SpawnRecorder` 把进程组号记进信封
+  `pgid`（先 `"spawning"`、再真实组号），主进程退出后探测整个组，确认无成员才清空。组里还有成员、或 Web 启动时
+  探测到上次留下的组还在（或判定不了），就进入**写入阻止**（只在内存，每次启动重新探测）：worker 不执行新作业、
+  可写会话与宿主写端点被拒、回滚 / 保留现状不可用，直到用户「重新检测」或确认后解除。
 
 信封与日志都是派生物：放 `workspace/` 下（不进 zip、索引、图谱），删掉不影响知识库。零 LLM。
 """
@@ -34,7 +37,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import IO
 
-from .. import kblock, preimage, stopscope
+from .. import kblock, pgroup, preimage, stopscope
 from ..errors import EXIT_AGENT_ERROR, EXIT_USAGE
 from ..oneclick import ACTIVE_STATES as IMPORT_ACTIVE_STATES
 from ..oneclick import iter_tasks as iter_import_tasks
@@ -84,6 +87,17 @@ class TaskLimitError(Exception):
 
 class TaskStateError(Exception):
     """任务当前状态不允许这个操作。"""
+
+
+class WriteBlockedError(TaskStateError):
+    """写入阻止期间（§4.6）不允许这个操作：端点转 423。"""
+
+
+WRITE_BLOCKED_HINT = "后台残留进程未退出，暂不能写入。请到任务中心确认这些进程已退出后再继续。"
+RESIDUAL_MSG = (
+    "Agent 主进程已结束，但它的进程组（pgid {pgid}）里还有进程在运行，可能仍在写入。已阻止新的写入；"
+    "确认这些进程退出后，可以回滚到任务开始前，或保留现状。"
+)
 
 
 def _now() -> str:
@@ -174,6 +188,9 @@ class TaskStore:
         # 作业函数已自己定下的终态（取消后回滚完成 / 回滚失败 / 中断任务的回滚结果），on_finish 照用、不按退出码改判。
         self._outcomes: dict[str, str] = {}
         self._pre_base = preimage_base(self._root)
+        # 写入阻止（§4.6）：task_id → {pgid, state(alive/unknown), title}。只在内存，每次启动重新探测。
+        self._blocks: dict[str, dict] = {}
+        self.on_unblock: Callable[[], None] | None = None  # 阻止全部解除时调（create_app 注入 JobQueue.resume_held）
         self._load_all()
 
     # ── 持久化 ────────────────────────────────────────────────────────────────
@@ -391,6 +408,7 @@ class TaskStore:
                 "error": None,
                 "holder": None,
                 "retry_of": retry_of,
+                "pgid": None,  # 当前 Agentao 子进程组号（§4.6）；None = 没有子进程在跑
                 "owner_pid": os.getpid(),
                 "owner_boot": _BOOT_ID,
             }
@@ -545,12 +563,18 @@ class TaskStore:
                 return self._stopped_before_agent(task_id)
             stopped = False
             outcome: object = None
+            rec = _SpawnRecorder(self, task_id)
             try:
-                with stopscope.stop_scope(ev):
+                with stopscope.stop_scope(ev), stopscope.spawn_scope(rec):
                     outcome = inner(emit)
+            except stopscope.ResidualProcessError:
+                rec.hit = True  # 进程组没退干净（或写入已被阻止）：下面按「已中断、阻止写入」收尾
             except stopscope.StopRequested:
                 stopped = True
             except Exception as exc:
+                if rec.residual is not None:
+                    print(f"\n（作业抛出异常：{type(exc).__name__}: {exc}）")
+                    return self._residual_outcome(task_id, rec)
                 with self._lock:  # 与 request_stop 二选一：判定与关闭取消窗口在同一把锁里
                     stopped = ev.is_set()
                     self._stops.pop(task_id, None)
@@ -561,10 +585,16 @@ class TaskStore:
                 # 取消之后才出的异常（如子进程被结束引发的错误）：照样按取消回滚，异常留一行在日志里
                 print(f"\n（取消后作业抛出异常：{type(exc).__name__}: {exc}）")
             except BaseException:
+                if rec.residual is not None:
+                    self._residual_outcome(task_id, rec)
+                    raise
                 with self._lock:
                     self._stops.pop(task_id, None)
                 self._drop_preimage(task_id)
                 raise
+            if rec.hit or rec.residual is not None:
+                # 决策 D11：组里还有成员，Agent 可能仍在写——不回滚（会被它的后续写入破坏）、不删前像，记已中断。
+                return self._residual_outcome(task_id, rec)
             with self._lock:  # 关闭取消窗口：此后 request_stop 一律失败
                 stopped = stopped or ev.is_set()
                 self._stops.pop(task_id, None)
@@ -579,6 +609,92 @@ class TaskStore:
             return EXIT_USAGE
 
         return run
+
+    def _residual_outcome(self, task_id: str, rec: _SpawnRecorder) -> int:
+        """残留进程收尾：任务记 interrupted（前像保留，与结局同一次落盘），写入阻止已由 `_SpawnRecorder` 置上。"""
+        pgid = rec.residual
+        if pgid is None:  # 起子进程时就被拒（写入已被阻止）：报阻止里记着的组号
+            with self._lock:
+                pgid = next((b["pgid"] for b in self._blocks.values()), None)
+        msg = RESIDUAL_MSG.format(pgid=pgid if pgid is not None else "未知")
+        with self._lock:
+            self._stops.pop(task_id, None)
+            self._outcomes[task_id] = "interrupted"
+        self._set_fields(task_id, settled="interrupted", error=msg)
+        print(f"\n✗ {msg}")
+        return EXIT_AGENT_ERROR
+
+    # ── 残留进程与写入阻止（§4.6）─────────────────────────────────────────────────
+
+    def _add_block(self, task_id: str, pgid: object, state: str) -> None:
+        with self._lock:
+            env = self._envs.get(task_id) or {}
+            self._blocks[task_id] = {
+                "task_id": task_id,
+                "title": env.get("title"),
+                "pgid": pgid,
+                "state": state,
+                "started": env.get("started"),
+            }
+
+    def write_blocked(self) -> bool:
+        with self._lock:
+            return bool(self._blocks)
+
+    def write_block_view(self) -> dict | None:
+        """`/api/tasks` 的 `write_blocked`：没有阻止 → None。"""
+        with self._lock:
+            if not self._blocks:
+                return None
+            return {"message": WRITE_BLOCKED_HINT, "groups": [dict(b) for b in self._blocks.values()]}
+
+    def probe_residuals(self) -> list[str]:
+        """Web 启动时（`recover` 之后）探测上次留下的进程组：仍存活或判定不了的进入写入阻止，已退出的清空 `pgid`。
+
+        跳过别的在世 Web 进程正在跑的任务（它们的组由那个进程管）。返回进入阻止的任务 id。"""
+        with self._lock:
+            cands = [
+                dict(e)
+                for e in self._envs.values()
+                if e.get("pgid") is not None and not (e.get("state") in ACTIVE_STATES and not _owned_here(e))
+            ]
+        blocked: list[str] = []
+        for env in cands:
+            verdict = pgroup.probe_recorded(env.get("pgid"), env.get("started"))
+            if verdict == pgroup.GONE:
+                self._set_fields(env["id"], pgid=None)
+            else:
+                self._add_block(env["id"], env.get("pgid"), verdict)
+                blocked.append(env["id"])
+        return blocked
+
+    def recheck_block(self) -> dict | None:
+        """「重新检测」：已退出的组清空 `pgid`、移出阻止；全部清空即解除。返回此后的阻止状态。"""
+        with self._lock:
+            entries = [dict(b) for b in self._blocks.values()]
+        for b in entries:
+            if pgroup.probe_recorded(b["pgid"], b.get("started")) == pgroup.GONE:
+                self._set_fields(b["task_id"], pgid=None)
+                with self._lock:
+                    self._blocks.pop(b["task_id"], None)
+        return self._after_block_change()
+
+    def release_block(self) -> None:
+        """「我已确认，解除阻止」：用户确认进程组已不在（或组号已被无关进程复用）。清空信封里的组号，免得下次启动又拦。"""
+        with self._lock:
+            ids = list(self._blocks)
+        for task_id in ids:
+            self._set_fields(task_id, pgid=None)
+            with self._lock:
+                self._blocks.pop(task_id, None)
+        self._after_block_change()
+
+    def _after_block_change(self) -> dict | None:
+        view = self.write_block_view()
+        if view is None and self.on_unblock is not None:
+            with contextlib.suppress(Exception):
+                self.on_unblock()  # 在本类锁外调：JobQueue 放回扣住的作业
+        return view
 
     def has_preimage(self, task_id: str) -> bool:
         """任务还有可用的前像（与列表里的 `has_preimage` 同一判据）。"""
@@ -691,11 +807,13 @@ class TaskStore:
     def start_rollback(self, task_id: str, enqueue: Callable[[str, Callable[[Emit], object]], object]) -> None:
         """中断 / 回滚失败的任务：记 rolling_back，把回滚作为写作业入队（`enqueue(task_id, fn)`）。
 
-        **调用方须已提示用户确认没有残留的 Agent 进程**（§4.6 的自动探测暂缓）。"""
+        写入阻止期间（§4.6：有残留进程组）→ `WriteBlockedError`。"""
         with self._lock:
             env = self._envs.get(task_id)
             if env is None:
                 raise TaskStateError("未知任务")
+            if self._blocks:
+                raise WriteBlockedError(WRITE_BLOCKED_HINT)
             if env.get("kind") in NO_PREIMAGE_KINDS:
                 what = "恢复" if env.get("kind") == "restore" else "撤回"
                 raise TaskStateError(f"{what}任务没有前像，不能回滚；重新预览并提交一次即可完成剩余步骤。")
@@ -733,11 +851,13 @@ class TaskStore:
                 raise
 
     def abandon(self, task_id: str) -> None:
-        """保留现状：删前像，任务记 abandoned。只对中断 / 回滚失败的任务。"""
+        """保留现状：删前像，任务记 abandoned。只对中断 / 回滚失败的任务；写入阻止期间 → `WriteBlockedError`。"""
         with self._lock:
             env = self._envs.get(task_id)
             if env is None:
                 raise TaskStateError("未知任务")
+            if self._blocks:
+                raise WriteBlockedError(WRITE_BLOCKED_HINT)
             if env.get("kind") in NO_PREIMAGE_KINDS:
                 what = "恢复" if env.get("kind") == "restore" else "撤回"
                 raise TaskStateError(f"{what}任务没有「保留现状」：重新预览并提交一次即可完成剩余步骤，或删除这条记录。")
@@ -938,6 +1058,9 @@ class TaskStore:
             "remove_writes_began": env.get("remove_writes_began"),
             "restore_writes_began": env.get("restore_writes_began"),
             "superseded_by": env.get("superseded_by"),
+            # §4.6：当前子进程组号；`pgid_tracked` 为假的是记录组号之前的旧任务，回滚前仍要用户自查残留进程
+            "pgid": env.get("pgid"),
+            "pgid_tracked": "pgid" in env,
         }
 
     def running_brief(self) -> dict | None:
@@ -966,7 +1089,12 @@ class TaskStore:
         attention.sort(key=lambda r: r.get("finished") or "", reverse=True)
         active.sort(key=lambda r: (r.get("created") or "", r["id"]))
         recent.sort(key=lambda r: (r.get("finished") or r.get("updated") or "", r["id"]), reverse=True)
-        return {"attention": attention, "active": active, "recent": recent[:RECENT_LIMIT]}
+        return {
+            "attention": attention,
+            "active": active,
+            "recent": recent[:RECENT_LIMIT],
+            "write_blocked": self.write_block_view(),
+        }
 
     def detail(self, task_id: str, log_after: int = 0) -> dict | None:
         """单个任务详情：信封 + 回执 + 日志增量（从字节偏移 `log_after` 起，至多 `LOG_CHUNK_BYTES`）。
@@ -1011,3 +1139,43 @@ class TaskStore:
             "text": data.decode("utf-8", errors="replace"),
             "skipped": start > offset,
         }
+
+
+class _SpawnRecorder:
+    """`stopscope.SpawnHook` 的任务实现（§4.6）：起子进程前后把进程组号记进信封，退出后探测整组。
+
+    `residual`：探测到仍有成员（或判定不了）的组号；`hit`：起子进程被拒或抛出了 `ResidualProcessError`。"""
+
+    def __init__(self, store: TaskStore, task_id: str) -> None:
+        self._store = store
+        self._task_id = task_id
+        self.residual: int | None = None
+        self.hit = False
+
+    def spawning(self) -> None:
+        if self.residual is not None or self._store.write_blocked():
+            self.hit = True  # 决策 D11：解除前不启动下一子进程（自愈轮等）
+            raise stopscope.ResidualProcessError(self.residual, WRITE_BLOCKED_HINT)
+        if not self._store.set_fields(self._task_id, pgid=pgroup.SPAWNING):
+            raise OSError("任务记录写不进（workspace/ 不可写？），不启动 Agent")
+
+    def spawned(self, pgid: int) -> None:
+        if not self._store.set_fields(self._task_id, pgid=pgid):
+            raise OSError("进程组号写不进任务记录（workspace/ 不可写？），已结束子进程")
+
+    def exited(self, pgid: int | None) -> bool:
+        try:
+            if pgid is not None and not pgroup.wait_gone(pgid):
+                self.residual = pgid
+                self._store._add_block(self._task_id, pgid, pgroup.ALIVE)
+                return False
+            # 已无成员：清空组号。落盘失败也无妨——信封留着整数组号，下次启动探测到已退出照样清。
+            self._store.set_fields(self._task_id, pgid=None)
+            return True
+        except Exception:  # noqa: BLE001 — 本方法不能抛（runtime 在异常路径上调它）；判不了就按存活
+            if pgid is None:
+                return True
+            self.residual = pgid
+            with contextlib.suppress(Exception):
+                self._store._add_block(self._task_id, pgid, pgroup.UNKNOWN)
+            return False

@@ -54,6 +54,8 @@ LOCK_BACKOFF_MAX_S = 60.0
 LOCK_WAIT_LIMIT_S = 30 * 60
 # 开始前被取消的作业输出 / 任务信封 error 共用的说明。
 CANCELLED_BEFORE_START = "已取消：任务还没开始，没有写入任何内容。"
+# 写入阻止（P4.33 §4.6）期间到达 worker 的非任务作业（投喂、上传、一键入库等）的失败说明。
+WRITE_BLOCKED_MSG = "后台残留进程未退出，暂不能写入。到任务中心确认这些进程已退出后，再重试。"
 
 
 class JobObserver(Protocol):
@@ -168,6 +170,18 @@ class WriteGate:
         # P4.33：「此刻谁在写」的描述回调（create_app 注入 TaskStore.running_brief）。可写 turn 等写锁前
         # 用它给前端推一帧等待提示；只用于显示，不参与锁的正确性。None = 不推（reader / 旧测试）。
         self.describe_writer: Callable[[], dict | None] | None = None
+        # P4.33 §4.6：「此刻处于写入阻止」的判定（create_app 注入 TaskStore.write_blocked）。可写 turn 在进入可写区
+        # 之前、以及取得写锁之后各查一次，为真即以错误帧结束。None = 从不阻止。
+        self.write_blocked: Callable[[], bool] | None = None
+
+    def is_write_blocked(self) -> bool:
+        cb = self.write_blocked
+        if cb is None:
+            return False
+        try:
+            return bool(cb())
+        except Exception:  # noqa: BLE001 — 判不了就按阻止（宁可多拦）
+            return True
 
     def bump_wiki_generation(self) -> None:
         """标记 wiki/ 可能已变（ingest/heal 作业完成、或改了 violation 集的可写 turn 收尾时调）。"""
@@ -281,6 +295,7 @@ class JobQueue:
         write_lock: threading.Lock | None = None,
         on_job_done: Callable[[str], None] | None = None,
         observer: JobObserver | None = None,
+        blocked: Callable[[], bool] | None = None,
     ) -> None:
         # 按提交序号排序的优先队列（P4.33 T2）：停放后放回的任务回到它原来的位置，不被后提交的超过。
         # 未停放过的作业序号单调递增，行为与 FIFO 相同。
@@ -303,6 +318,9 @@ class JobQueue:
         # 行为：唯一写者就是本 worker，自带 FIFO 串行）。绝不与 `_lock`（只护作业表）混用。
         self._write_lock = write_lock
         self._observer = observer  # P4.33 任务信封观察者；None = 不持久化（旧测试 / reader）
+        # P4.33 §4.6 写入阻止：为真时 worker 不执行新作业——任务作业「扣住」（与停放同一张表，不设定时器，
+        # 信封仍是 queued），解除时 `resume_held()` 按原顺序放回；非任务作业立即以失败收尾（它们的提交端点本该已 423）。
+        self._blocked = blocked
         self._worker = threading.Thread(target=self._run, name="guanlan-jobs", daemon=True)
         self._worker.start()
 
@@ -477,6 +495,18 @@ class JobQueue:
         except RuntimeError:  # 起不了线程：不能让 _park_timer 停在一个没启动的定时器上，否则停放的任务永远放不回
             self._release_parked()
 
+    def resume_held(self) -> None:
+        """写入阻止解除（P4.33 §4.6）：把扣住与停放着的作业一起按原顺序放回队列。"""
+        self._release_parked()
+
+    def _is_blocked(self) -> bool:
+        if self._blocked is None:
+            return False
+        try:
+            return bool(self._blocked())
+        except Exception:  # noqa: BLE001 — 判不了就按阻止处理（宁可多拦）
+            return True
+
     def _release_parked(self) -> None:
         # 放回队列，信封**不**在这里改回 queued：命令行多半还占着，worker 马上又会撞上、再停放，每个退避周期
         # 来回翻「排队中 / 等待写锁」只是噪声。什么时候真不再等命令行了？——有任务取得写锁的那一刻：
@@ -498,7 +528,17 @@ class JobQueue:
             # 任务作业定时重新入队（P4.33 T2），不占着 worker 等。
             lock_error: Exception | None = None
             cancelled = False
-            if self._write_lock is not None:
+            blocked_error: str | None = None
+            if not job.cancel_requested and self._is_blocked():
+                if job.task_id is not None:
+                    # 任务作业扣住不丢：信封仍是 queued，解除阻止时放回；期间照样可以取消（cancel_task 会放回它）。
+                    with self._lock:
+                        self._parked[int(job.id)] = item
+                    continue
+                blocked_error = WRITE_BLOCKED_MSG
+            if blocked_error is not None:
+                cancelled = False
+            elif self._write_lock is not None:
                 # 有更早提交的任务正停放着等命令行释放库：这个任务也停放，不超车（依赖顺序如「先 ingest 再 heal」）。
                 ahead = self._parked_ahead(job) if job.task_id is not None and not job.cancel_requested else None
                 if ahead is not None:
@@ -514,6 +554,15 @@ class JobQueue:
                 if retry_after is not None:
                     self._park(item, retry_after)
                     continue
+                if lock_error is None and not cancelled and self._is_blocked():
+                    # 等写锁期间出现了写入阻止（如前一个任务留下残留进程）：放回写锁，不执行。
+                    self._write_lock.release()
+                    if job.task_id is not None:
+                        with self._lock:
+                            job.started = False
+                            self._parked[int(job.id)] = item
+                        continue
+                    blocked_error = WRITE_BLOCKED_MSG
             else:
                 cancelled = not self._mark_started(job)
             job.cancelled = cancelled
@@ -529,7 +578,7 @@ class JobQueue:
             # running 态实时渲染）。worker 收尾会清空 progress，故不污染最终 output。无回调 → 不起线程。
             hb_stop: threading.Event | None = None
             hb_thread: threading.Thread | None = None
-            if progress is not None and not cancelled:  # 开始前取消的作业不执行，不起心跳
+            if progress is not None and not cancelled and blocked_error is None:  # 不执行的作业不起心跳
                 hb_stop = threading.Event()
                 hb_start = time.monotonic()
 
@@ -559,10 +608,13 @@ class JobQueue:
             # 任务信封翻 running 放在**取得写锁之后**（P4.33）：等锁期间信封仍是 queued——等待提示不会把一个
             # 还在排队的任务说成「正在写」，服务在等锁时退出也不会把它记成「可能已写入一部分」的 interrupted。
             # 取锁失败（库被 CLI 占用等）不翻 running，直接由收尾记 failed。
-            if lock_error is None and not cancelled:
+            if lock_error is None and not cancelled and blocked_error is None:
                 self._notify("on_start", job)
             try:
-                if cancelled:
+                if blocked_error is not None:
+                    buf.write(blocked_error)
+                    job.exit_code = EXIT_USAGE
+                elif cancelled:
                     buf.write(CANCELLED_BEFORE_START)
                 elif lock_error is not None:
                     if isinstance(lock_error, kblock.KBLockBusy):
@@ -597,7 +649,7 @@ class JobQueue:
                     if hb_thread is not None:
                         hb_thread.join(timeout=1.0)
                 job.progress = ""  # 清瞬时进度：最终结果只看 output（干净摘要，不含心跳历史）
-                if self._write_lock is not None and lock_error is None and not cancelled:
+                if self._write_lock is not None and lock_error is None and not cancelled and blocked_error is None:
                     self._write_lock.release()  # 写执行收尾即释放，早于状态翻转/唤醒
                 # 顺序要紧：先写 output、再翻 state="done"，最后 set()。轮询读者只在见到
                 # state=="done" 后读 output（同线程程序序 + GIL 原子赋值保证"见 done 必见完整
@@ -618,6 +670,6 @@ class JobQueue:
                 job.done_event.set()
             # 完工回调在 write_lock 释放后调（不在临界区内做额外工作）；best-effort：异常不能
             # 让 worker 死（它已捕获作业本体异常，这里再裹一层只为隔离回调意外）。
-            if self._on_job_done is not None and not cancelled:  # 开始前取消的作业没写任何东西
+            if self._on_job_done is not None and not cancelled and blocked_error is None:  # 没执行的作业没写任何东西
                 with contextlib.suppress(Exception):
                     self._on_job_done(job.kind)

@@ -791,3 +791,12 @@ body.hide-thinking .chat-think { display: none; }
 .doctor-deep .doctor-act:disabled { opacity: .5; cursor: default; }
 /* 索引修复预览（P4.34 §6.2）：删除悬空条目的勾选行。 */
 .reindex-prune { display: flex; align-items: center; gap: .35rem; margin: .8rem 0 .2rem; font-size: .88rem; cursor: pointer; }
+
+/* P4.33 §4.6 写入阻止横幅 */
+.write-block-banner { padding: .55rem 1.2rem; background: #fdecea; color: #7a1c1c; border-bottom: 1px solid #f3b8b3; font-size: .82rem; line-height: 1.5; }
+.write-block-banner[hidden] { display: none; }
+.write-block-banner .wb-group { margin: .2rem 0; }
+.write-block-banner code { background: #fff; border: 1px solid #f3b8b3; border-radius: 3px; padding: 0 .3rem; font-size: .78rem; user-select: all; }
+.write-block-banner .wb-actions { display: flex; gap: .5rem; margin-top: .3rem; }
+.write-block-banner button { font-size: .75rem; padding: .15rem .6rem; border: 1px solid #c77; border-radius: 4px; background: #fff; color: #7a1c1c; cursor: pointer; }
+.write-block-banner button:disabled { opacity: .5; cursor: default; }
