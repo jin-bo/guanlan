@@ -126,7 +126,7 @@ async function submitRestore(st, btn) {
       return;
     }
     btn.disabled = false;
-    if (res.status === 423) showOverlayError(t("task.busyWritable"));
+    if (res.status === 423) showOverlayError(busy423Text());
     else if (res.status === 429) showOverlayError(t("task.limit"));
     else showOverlayError(t("common.submitFail", apiDetail(data, res.status)));
     return;
@@ -372,7 +372,7 @@ async function purgeTrash(name) {
       trashState.data.entries = trashState.data.entries.filter((x) => x.name !== gone && x.name !== name);
     }
   } else if (res && res.status === 423) {
-    trashState.msg = { text: t("task.busyWritable"), cls: "report-bad" };
+    trashState.msg = { text: busy423Text(), cls: "report-bad" };
   } else {
     trashState.msg = { text: t("trash.purgeFail", apiDetail(data, res ? res.status : 0)), cls: "report-bad" };
   }

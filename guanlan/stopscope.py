@@ -25,14 +25,19 @@ import sys
 import threading
 from collections.abc import Iterator
 from contextvars import ContextVar
+from typing import Protocol
 
 __all__ = [
     "POLL_SECONDS",
+    "ResidualProcessError",
+    "SpawnHook",
     "StopRequested",
     "check",
     "current",
+    "current_hook",
     "isolate_kwargs",
     "kill_group",
+    "spawn_scope",
     "stop_scope",
     "wait",
 ]
@@ -47,6 +52,56 @@ class StopRequested(Exception):
 
     def __init__(self, message: str = "准备阶段已按要求停止") -> None:
         super().__init__(message)
+
+
+class ResidualProcessError(StopRequested):
+    """Agentao 主进程已退出，但它的进程组里还有成员（P4.33 §4.6，决策 D11）：可能仍在写库。
+
+    继承 `StopRequested`：与停止走同一条不被中途吞掉的路径，一直传到后台任务的收尾（`TaskStore.guarded`），
+    由那里改判「已中断、阻止写入」，**不回滚、不删前像**，也不再起下一个子进程。"""
+
+    def __init__(self, pgid: int | None = None, message: str | None = None) -> None:
+        self.pgid = pgid
+        super().__init__(
+            message
+            or f"Agent 主进程已退出，但它的进程组（pgid {pgid}）里还有进程在运行，可能仍在写入；已停止，不再启动新的 Agent。"
+        )
+
+
+class SpawnHook(Protocol):
+    """后台任务起 Agentao 子进程前后的回调（P4.33 §4.6）：把进程组号记进任务信封。
+
+    - `spawning()`：起子进程之前。记 `pgid: "spawning"`；记不下或写入已被阻止 → 抛异常，不起子进程。
+    - `spawned(pgid)`：`Popen` 返回之后，记真实组号；记不下 → 抛异常，调用方整组结束子进程。
+    - `exited(pgid)`：子进程（主进程）已收尸之后，探测整个组。组里已无成员 → 清空 `pgid`、返回 True；
+      仍有成员（或判定不了）→ 保留组号、进入写入阻止，返回 False。`pgid=None`：根本没起来，直接清空。
+    """
+
+    def spawning(self) -> None: ...
+
+    def spawned(self, pgid: int) -> None: ...
+
+    def exited(self, pgid: int | None) -> bool: ...
+
+
+_hook: ContextVar[SpawnHook | None] = ContextVar("guanlan_spawn_hook", default=None)
+
+
+@contextlib.contextmanager
+def spawn_scope(hook: SpawnHook | None) -> Iterator[None]:
+    """在本线程（及其 `contextvars` 上下文）内登记子进程回调；`hook=None` 时什么也不做。"""
+    if hook is None:
+        yield
+        return
+    token = _hook.set(hook)
+    try:
+        yield
+    finally:
+        _hook.reset(token)
+
+
+def current_hook() -> SpawnHook | None:
+    return _hook.get()
 
 
 @contextlib.contextmanager

@@ -18,6 +18,7 @@ let taskPollAgain = false;
 let taskTable = new Map(); // id → 最近一次看到的列表行
 let taskTracked = new Set(); // 上次看到时仍未结束的 id（含刚提交、还没出现在列表里的）
 let taskView = { attention: [], active: [], recent: [] };
+let writeBlock = null; // §4.6 写入阻止：/api/tasks 的 write_blocked（null = 没有阻止）
 let taskExpanded = null; // 抽屉里展开的任务 id
 let taskLog = { id: null, next: 0, text: "" }; // 展开任务的日志增量缓存
 
@@ -149,6 +150,7 @@ async function pollTasksOnce() {
     return TASK_POLL_IDLE_MS;
   }
   taskView = { attention: data.attention || [], active: data.active || [], recent: data.recent || [] };
+  setWriteBlock(data.write_blocked || null);
   const rows = [...taskView.attention, ...taskView.active, ...taskView.recent];
   const seen = new Set();
   for (const row of rows) {
@@ -400,6 +402,10 @@ function renderTaskActions(row, box) {
     const b = document.createElement("button");
     b.type = "button";
     b.textContent = label;
+    if (writeBlock && (act === "rollback" || act === "abandon")) { // §4.6：残留进程未退出前不可用
+      b.disabled = true;
+      b.title = t("task.block.disabled");
+    }
     b.addEventListener("click", (e) => { e.stopPropagation(); taskAction(row, act, b); });
     bar.appendChild(b);
   }
@@ -438,9 +444,10 @@ function pushTaskActions(row, actions) {
 }
 
 // 需要确认的操作：运行中取消（会回滚）、回滚、保留现状。
+// 回滚：记录了进程组号的任务由服务端探测残留进程（§4.6）；之前的旧任务仍提示用户自查。
 function taskActionConfirm(row, act) {
   if (act === "cancel" && row.state === "running") return window.confirm(t("task.confirm.cancelRunning"));
-  if (act === "rollback") return window.confirm(t("task.confirm.rollback"));
+  if (act === "rollback") return window.confirm(row.pgid_tracked ? t("task.confirm.rollbackTracked") : t("task.confirm.rollback"));
   if (act === "abandon") {
     return window.confirm(row.has_preimage ? t("task.confirm.abandon") : t("task.confirm.abandonNoPreimage"));
   }
@@ -457,7 +464,7 @@ async function taskAction(row, act, btn) {
   try {
     const res = await fetch(url, { method: act === "delete" ? "DELETE" : "POST" });
     const data = await res.json().catch(() => ({}));
-    if (res.status === 423) throw new Error(t("task.busyWritable"));
+    if (res.status === 423) throw new Error(busy423Text());
     if (!res.ok) throw new Error(apiDetail(data, res.status));
     if (act === "retry") {
       // 服务端建不了任务记录（workspace 写不了）时作业照跑、只是不进任务中心：也要告诉用户已提交，免得再点一次。
@@ -598,3 +605,80 @@ $("#tasks-btn").addEventListener("click", () => {
   if (taskDrawerTab === "trash") loadTrash(); // 上次停在回收区页签：重开时重拉，不显示旧缓存（P4.36）
 });
 $("#task-drawer-close").addEventListener("click", closeTaskDrawer);
+
+// ── 写入阻止横幅（§4.6）────────────────────────────────────────────────────────
+// 后台残留 Agent 进程组未确认退出：顶栏下常驻横幅，列出组号与自查命令，给「重新检测」「我已确认，解除阻止」。
+// 不提供「结束进程组」：组号可能已被无关进程复用（服务端同样不提供）。
+
+// 423 的提示：写入阻止期间是残留进程，否则是可写会话（各处 423 共用）。
+function busy423Text() {
+  return writeBlock ? t("task.block.busy") : t("task.busyWritable");
+}
+
+function setWriteBlock(block) {
+  const was = !!writeBlock;
+  writeBlock = block && Array.isArray(block.groups) && block.groups.length ? block : null;
+  renderWriteBlockBanner();
+  if (was !== !!writeBlock && taskDrawerOpen() && taskDrawerTab !== "trash") renderTaskDrawer(); // 回滚按钮随之可用 / 置灰
+}
+
+function renderWriteBlockBanner() {
+  const el = $("#write-block-banner");
+  if (!el) return;
+  el.innerHTML = "";
+  el.hidden = !writeBlock;
+  if (!writeBlock) return;
+  const head = document.createElement("div");
+  head.textContent = t("task.block.title");
+  head.style.fontWeight = "600";
+  el.appendChild(head);
+  for (const g of writeBlock.groups) {
+    const line = document.createElement("div");
+    line.className = "wb-group";
+    const title = g.title || g.task_id || "";
+    const numeric = typeof g.pgid === "number";
+    const why = g.state === "alive" ? t("task.block.alive") : t("task.block.unknown");
+    line.append(numeric ? t("task.block.group", title, g.pgid, why) : t("task.block.groupSpawning", title, why), " ");
+    const cmd = document.createElement("code");
+    cmd.textContent = numeric ? `ps -o pid,command -g ${g.pgid}` : 'ps aux | grep "agentao run"';
+    line.appendChild(cmd);
+    el.appendChild(line);
+  }
+  const cli = document.createElement("div");
+  cli.textContent = t("task.block.cli");
+  el.appendChild(cli);
+  const bar = document.createElement("div");
+  bar.className = "wb-actions";
+  const recheck = document.createElement("button");
+  recheck.type = "button";
+  recheck.textContent = t("task.block.recheck");
+  recheck.addEventListener("click", () => writeBlockAction("recheck", recheck));
+  const release = document.createElement("button");
+  release.type = "button";
+  release.textContent = t("task.block.release");
+  release.addEventListener("click", () => {
+    if (!window.confirm(t("task.block.confirm1"))) return;
+    if (!window.confirm(t("task.block.confirm2"))) return; // 二次确认（§4.6）
+    writeBlockAction("release", release);
+  });
+  bar.append(recheck, release);
+  el.appendChild(bar);
+}
+
+async function writeBlockAction(act, btn) {
+  btn.disabled = true;
+  try {
+    const res = await fetch(`/api/tasks/write-block/${act}`, { method: "POST" });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(apiDetail(data, res.status));
+    setWriteBlock(data.write_blocked || null);
+    if (act === "release") showToast(t("task.block.released"), "ok");
+    else if (writeBlock) showToast(t("task.block.still"), "bad");
+    else showToast(t("task.block.cleared"), "ok");
+    scheduleTaskPoll(0); // 扣住的任务已放回队列：尽快刷新状态
+  } catch (e) {
+    showToast(t("task.actionFail", e.message), "bad");
+  } finally {
+    btn.disabled = false;
+  }
+}

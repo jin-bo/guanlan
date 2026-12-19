@@ -190,7 +190,7 @@ async function submitRemove(st) {
   if (!res.ok) {
     for (const [b, was] of btns) b.disabled = was;
     if (!live) return;
-    if (res.status === 423) showOverlayError(t("task.busyWritable"));
+    if (res.status === 423) showOverlayError(busy423Text());
     else if (res.status === 429) showOverlayError(t("task.limit"));
     else if (data.detail && typeof data.detail === "object" && data.detail.reason) {
       // 结构化 409（待续任务 / 归属冲突 / 导入未完成）：与预览同一套错误视图，带「从任务中心继续」与依据清单

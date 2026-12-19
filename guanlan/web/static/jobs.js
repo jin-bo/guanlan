@@ -152,7 +152,7 @@ function showOverlayError(message) {
 }
 
 function submitErrorText(e) {
-  if (e.busy) return t("task.busyWritable");
+  if (e.busy) return busy423Text();
   if (e.limit) return t("task.limit");
   return t("common.submitFail", e.message);
 }

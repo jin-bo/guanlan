@@ -121,8 +121,15 @@ class ProfileUnavailableError(RuntimeError):
     """`/profile on|off` 时本会话没有可开关的画像（无来源或构造时读取失败，P5.5.2 决策W6）→ 端点 409。"""
 
 
+class WriteBlockedError(RuntimeError):
+    """写入阻止期间（P4.33 §4.6：后台残留 Agent 进程未确认退出）的可写 turn：不进入写锁等待，端点转错误帧。"""
+
+
 class GoalActiveError(RuntimeError):
     """活动期对 goal 做了须先 pause 的操作（设新 / clear / 替换）。端点转 409（决策P4.16-15/19）。"""
+
+
+_WRITE_BLOCKED_TURN = "后台残留进程未退出，暂不能写入。请到任务中心确认这些进程已退出后再发送；只读问答不受影响。"
 
 
 def _continuation_prompt(objective: str) -> str:
@@ -916,6 +923,10 @@ class Conversation:
                     # 层③（决策P4.5-10）：进可写区，宿主写端点这段内一律 423（兜 shell curl 旁路）。
                     if self._write_gate is not None:
                         self._write_gate.enter_writable()
+                        # P4.33 §4.6：后台残留进程未确认退出 → 不等写锁，直接以错误帧结束。放在 enter_writable 之后：
+                        # finally 无条件 exit_writable，先抛会把别的活跃可写 turn 的计数减掉、让层③ 失效。
+                        if self._write_gate.is_write_blocked():
+                            raise WriteBlockedError(_WRITE_BLOCKED_TURN)
                         # 单写者写锁（决策P4.5-6）：**异步**取阻塞锁，绝不在事件循环线程直接 acquire
                         # 阻塞（否则 read-only turn / job 轮询 / UI 全卡死）。锁序：已持 self.lock。
                         # 持有标志经 acquire_thunk 在线程函数内置位（见 lock_held 注释），不依赖 await
@@ -940,6 +951,13 @@ class Conversation:
                                 self._write_gate.acquire_thunk(lock_held)
                             )
                             thread_safe_emit("waiting_for_task", {"waiting": False})
+                        # 等写锁期间可能出现了写入阻止（前一个后台任务留下残留进程）：拿到锁也不写。
+                        # 本轮什么都还没做：先还锁、清持有标志，收尾段因此跳过可写收尾（同没拿到锁）。
+                        if self._write_gate.is_write_blocked():
+                            if lock_held[0]:
+                                lock_held[0] = False
+                                self._write_gate.write_lock.release()
+                            raise WriteBlockedError(_WRITE_BLOCKED_TURN)
                     # 层②（决策P4.5-3/c）：只拍 AGENTAO.md 一个文件（近免费）；raw/ 树不扫。
                     before_agentao = snapshot_agentao(self._kb)
                     # check 基线（决策P4.5-4 修订）：收尾只 surface 本轮**新增**的 violations——否则

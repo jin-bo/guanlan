@@ -281,8 +281,19 @@ def _run_in_new_session(cmd: list[str], *, input: str, capture_output: bool, **k
     """
     pipe = subprocess.PIPE if capture_output else None
     ev = stopscope.current()
-    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=pipe, stderr=pipe, **kwargs) as proc:
+    hook = stopscope.current_hook()  # 后台任务（P4.33 §4.6）：起子进程前后把进程组号记进任务信封
+    if hook is not None:
+        hook.spawning()  # 写入已被阻止 / 记不下 → 抛出，不起子进程
+    try:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=pipe, stderr=pipe, **kwargs)
+    except BaseException:
+        if hook is not None:
+            hook.exited(None)  # 没起来：清掉 "spawning"
+        raise
+    with proc:
         try:
+            if hook is not None:
+                hook.spawned(proc.pid)  # 会话首进程的 pid 即组号
             if ev is None:
                 stdout, stderr = proc.communicate(input)
             else:
@@ -297,8 +308,15 @@ def _run_in_new_session(cmd: list[str], *, input: str, capture_output: bool, **k
                         pending = None
         except BaseException:
             stopscope.kill_group(proc)
+            if hook is not None:
+                # 整组结束后再探测：被 SIGKILL 的组员还要等 init 收尸；探测仍有成员就保留组号、阻止写入（exited 不抛异常）。
+                # 原异常照抛（停止 / 中断），由任务收尾按信封里的组号判断。
+                hook.exited(proc.pid)
             raise
-        return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+    # 主进程已退出并收尸。它派生的 shell / 后台进程可能还在（§4.6，决策 D11）：确认整组无成员才算结束。
+    if hook is not None and not hook.exited(proc.pid):
+        raise stopscope.ResidualProcessError(proc.pid)
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
 def _subprocess_runner(
@@ -351,7 +369,8 @@ def _subprocess_runner(
         cmd += ["--thinking", thinking]
 
     # 一键入库准备阶段的目录审校在 stop_scope 内跑（#173）：同样放进新会话，「停止」时才能整组结束。
-    new_session = new_session or stopscope.current() is not None
+    # 后台任务（P4.33 §4.6）要记进程组号，也须在新会话里起。
+    new_session = new_session or stopscope.current() is not None or stopscope.current_hook() is not None
     try:
         child_env = envelope_child_env(Path(working_directory))
     except (OSError, ValueError) as exc:
