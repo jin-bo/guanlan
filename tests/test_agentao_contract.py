@@ -1242,3 +1242,61 @@ def test_agentao_run_still_accepts_trust_project() -> None:
         [sys.executable, "-m", "agentao", "run", "--help"], capture_output=True, text=True, timeout=60
     )
     assert "--trust-project" in out.stdout
+
+
+# ── 长期记忆一律关闭（agentao ≥0.6.1）─────────────────────────────────────────────
+
+
+@pytest.fixture
+def user_memory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    """在临时 HOME 里放一份用户级记忆，返回其中的探针文字。"""
+    home = tmp_path / "home"
+    (home / ".agentao" / "memory").mkdir(parents=True)
+    probe = "GUANLAN-MEMORY-PROBE"
+    (home / ".agentao" / "memory" / "user.md").write_text(f"- {probe}\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    return probe
+
+
+def test_web_session_has_no_long_term_memory(user_memory: str, real_conv) -> None:
+    """Web / IM 会话不带长期记忆：用户级记忆文件存在也不进系统提示。"""
+    assert real_conv.agent.memory_files is None
+    assert user_memory not in real_conv.agent._build_system_prompt()
+
+
+def test_agentao_run_sends_no_long_term_memory(user_memory: str, real_kb: Path, monkeypatch) -> None:
+    """观澜的默认 runner 起真 `agentao run`，抓它发给模型的请求：不含用户级记忆，也没有记忆说明。"""
+    import http.server
+    import os
+    import sys
+    import threading
+
+    from guanlan.runtime import run_agent_task
+
+    # 用跑测试的这个环境里的 agentao：没激活 venv 时它不在 PATH 上。
+    monkeypatch.setenv("PATH", os.path.dirname(sys.executable) + os.pathsep + os.environ["PATH"])
+
+    bodies: list[str] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            bodies.append(self.rfile.read(int(self.headers["content-length"])).decode("utf-8"))
+            self.send_response(400)  # 不重试的错误：抓到请求即可
+            self.send_header("content-length", "0")
+            self.end_headers()
+
+        def log_message(self, *_args) -> None:
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setenv("OPENAI_BASE_URL", f"http://127.0.0.1:{server.server_port}/v1")
+    monkeypatch.setattr("guanlan.skill.ensure_skill_available", lambda _kb: None)
+    try:
+        run_agent_task("hi", working_directory=real_kb, skills=())
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert bodies, "agentao run 没有发出模型请求"
+    assert all(user_memory not in b and "Long-term Memory" not in b for b in bodies)

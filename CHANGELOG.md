@@ -3,6 +3,17 @@
 本项目所有显著变更记录于此。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。版本号单一来源为 `guanlan/__init__.py`。
 
+## [未发布]
+
+### 变更
+
+- **agentao 升到 0.6.1，并关闭它的长期记忆**（依赖约束 `agentao[cli]>=0.6.1,<0.7`；`guanlan/runtime.py`、`guanlan/web/conversation.py`）：agentao 0.6.0 把长期记忆从 SQLite 换成 `~/.agentao/memory/` 下的 Markdown 文件，`agentao run` 默认开启：内容进每次运行的系统提示，模型还能直接改写这些文件，而它们在知识库外，写门禁与回滚都管不到。观澜现在一律关闭：ingest / query / heal / audit 等子进程带 `--no-memory`，Web / IM 会话传 `memory_dir=None`；会话压缩摘要也不再带进后续运行。个性化请用画像（`--profile`）。以前经 `save_memory` 存的条目不再影响观澜，原数据库文件不动。
+- 随 agentao 0.6 一并得到：长中文文本不再被低估 token 而漏触发压缩；压缩后重读同一文件不再误停整轮；上下文溢出在更多情形下能恢复。单次压缩送给摘要模型的内容变多。
+
+### 升级须知
+
+- **已建的知识库请手动改 `AGENTAO.md`**：`init` 模板的「记忆」一节原先要求直接调用 `save_memory`，该工具已不存在；模板已改，但 `init` 不覆盖已有文件。请照 `examples/AGENTAO.md` 的「记忆」一节替换。
+
 ## [0.1.47] - 2026-12-18
 
 ### 新增

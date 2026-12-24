@@ -176,6 +176,7 @@ def test_subprocess_runner_trusts_the_kb_and_layers_its_dotenv(tmp_path: Path, m
     standalone.mkdir()
     assert run_agent_task("q", working_directory=standalone, skills=()).ok
     assert "--trust-project" in captured["cmd"]  # 项目根就是库：本次信任它
+    assert "--no-memory" in captured["cmd"]  # 长期记忆一律关闭，与姿态无关
 
 
 def test_unreadable_kb_dotenv_is_a_clear_runtime_error(tmp_path: Path, monkeypatch):
