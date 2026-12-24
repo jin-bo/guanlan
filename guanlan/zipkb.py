@@ -2,7 +2,7 @@
 
 `guanlan zip` 把一个知识库打成可分享的 zip。核心是**白名单**：只收 `AGENTAO.md`、`SCHEMA.md`、
 `wiki/`、`raw/`（`--no-raw` 不收）、库内 skill 目录 `skills/`（`--no-skills` 不收）与可选的 `graph/`（`--with-graph`）；库根其余一切——`.env`、
-`agentao.log*`、`.agentao/`（会话、记忆库、权限设置、工具输出）、`workspace/`、`.trash/`、用户随手放的脚本与
+`agentao.log*`、`.agentao/`（会话、旧版记忆库、权限设置、工具输出）、`workspace/`、`.trash/`、用户随手放的脚本与
 笔记——一律不收。黑名单只能挡住已知的私有文件，白名单对将来新出现的私有文件也默认不外泄。
 
 白名单目录内再滤：路径任一段以 `.` 开头的（`.DS_Store`、`._*`、`.git/`…）、操作系统杂项

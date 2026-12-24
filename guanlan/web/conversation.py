@@ -441,6 +441,9 @@ class Conversation:
             # P4.37（`--background-agents`）改写上面的结论：后台子 Agent 可开，但不许活过本轮——
             # `turn()` 收尾段的屏障在关写日志、释写锁之前等它们全部结束。开时传宿主自建的内存 store。
             bg_store=self._bg_store,
+            # 长期记忆一律关闭，与 CLI 子进程的 `--no-memory` 同口径（见 runtime）。agentao 0.6 见到自定义
+            # filesystem 本就默认关，这里显式写明，不靠上游的隐式判断。
+            memory_dir=None,
         )
         if model is not None:
             # --model 仅在给定时入 overrides：显式 model=None 会盖掉 .env 发现的模型、

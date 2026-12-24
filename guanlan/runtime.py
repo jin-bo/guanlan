@@ -352,6 +352,9 @@ def _subprocess_runner(
         "reject",
         "--max-iterations",
         str(max_iterations),
+        # 长期记忆一律关闭（agentao ≥0.6.1）：默认开着时，`~/.agentao/memory/` 的内容会进系统提示、影响入库与
+        # 问答，模型还能用写文件工具改写它——在知识库外，写门禁与回滚都管不到。个性化只走画像（P5.5）。
+        "--no-memory",
     ]
     # agentao ≥0.5.27 项目信任门：用户用 -C 指定的知识库本次即信任（不写信任记录），
     # 否则知识库的 skills/、.agentao/mcp.json 被扣下（见 kbtrust 模块说明）。

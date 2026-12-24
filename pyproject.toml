@@ -117,7 +117,12 @@ dependencies = [
     # `session_env` 叠好；Web 会话传 `project_trust=`；Web / IM 启动即 `load_env_files`；MCP 诊断页传给
     # `load_mcp_config`。不写 `~/.agentao/trusted_projects.json`。0.5.25 / 0.5.26 的 MCP 图片结果、按端点
     # 不提供被拒的工具 schema、缓存诊断字段，观澜不改调用方式。
-    "agentao[cli]>=0.5.27,<0.6",
+    # >=0.6.1：0.6.0 把长期记忆从 SQLite 换成 `~/.agentao/memory/` 下的 Markdown，由模型用普通写文件工具改写，
+    # 且 `agentao run` 默认开启——内容进每次运行的系统提示，又写在知识库外，写门禁与回滚都管不到。观澜一律关闭：
+    # 子进程带 `--no-memory`（0.6.1 才有，故下限是它），Web / IM 会话传 `memory_dir=None`。个性化只走 P5.5 画像。
+    # 同段还修了压缩：长中文文本不再按 ASCII 低估 token、压缩后重读文件不再触发 doom_loop、溢出恢复覆盖更多情形。
+    # 0.6.1 的 plan 模式改动不涉及观澜（不用 plan）。上界随 minor 走：0.7.0 会删一批弃用接口。
+    "agentao[cli]>=0.6.1,<0.7",
     "pyyaml>=6",        # P2 check：解析页面 frontmatter（见 docs/P2-最小闭环.md 决策2）
     # P4.31 网址导入：`guanlan/fetch.py` 用 httpx 下载（固定解析地址、逐跳检查）。它本已随 agentao 传递安装，
     # 显式声明是因为 fetch.py 是核心模块（将来 CLI `import <url>` 复用），不靠传递依赖。

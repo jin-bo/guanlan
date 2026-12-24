@@ -12,7 +12,7 @@ resolution-markers = [
 
 [[package]]
 name = "agentao"
-version = "0.5.27"
+version = "0.6.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anthropic" },
@@ -27,9 +27,9 @@ dependencies = [
     { name = "tree-sitter", marker = "sys_platform == 'win32'" },
     { name = "tree-sitter-powershell", marker = "sys_platform == 'win32'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/f5/dd/13ced4ac192e07d1ce33c5047e7e2bda60f399accc76f405a2472a37475e/agentao-0.5.27.tar.gz", hash = "sha256:e7c1ba30917c5749c0e3aff7206122425e58392a46d799003fba2e5e0299a44b", size = 1831938, upload-time = "2026-12-18T04:32:41.226Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/52/78/c00fb1a5d41e1a27c8dfef2dde91ac2f15a2a24920dc3c269b7e7adef78f/agentao-0.6.1.tar.gz", hash = "sha256:41afaad3cc66f364a08f102076ec0f7b6d0c0b7912b25dbfc1e1e8888a7f06b0", size = 1834051, upload-time = "2026-12-24T01:10:02.756Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/e6/50/b0df0a079692dfd6e6b447e776646cddf7bd812c2b08121e04db6472bd71/agentao-0.5.27-py3-none-any.whl", hash = "sha256:1a46923d94b83191c978436c6796525779d70368c7c3b8c76d01458f7d2d35dc", size = 1626138, upload-time = "2026-12-18T04:32:39.551Z" },
+    { url = "https://files.pythonhosted.org/packages/9a/8b/94004b53a77c515c15a0bca91808d3a09e0d1013a4f1611fabb528f1ff2f/agentao-0.6.1-py3-none-any.whl", hash = "sha256:bb217a986811e35126929ab99f83aa81223c33cbedc9f8117a933a3851b6a5a5", size = 1616014, upload-time = "2026-12-24T01:10:00.787Z" },
 ]
 
 [package.optional-dependencies]
@@ -705,7 +705,7 @@ test = [
 
 [package.metadata]
 requires-dist = [
-    { name = "agentao", extras = ["cli"], specifier = ">=0.5.27,<0.6" },
+    { name = "agentao", extras = ["cli"], specifier = ">=0.6.1,<0.7" },
     { name = "anyio", marker = "extra == 'im'", specifier = ">=4.1" },
     { name = "anyio", marker = "extra == 'im-feishu'", specifier = ">=4.1" },
     { name = "anyio", marker = "extra == 'im-weixin'", specifier = ">=4.1" },

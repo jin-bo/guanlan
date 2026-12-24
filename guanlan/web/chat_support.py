@@ -73,7 +73,6 @@ _WRITE_TOOL_NAMES = frozenset(
     {
         "write_file", "replace", "edit_file",
         "run_shell_command", "shell", "bash",
-        "save_memory", "plan_save", "plan_finalize",
     }
 )
 _READ_TOOL_NAMES = frozenset(
