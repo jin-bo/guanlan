@@ -229,32 +229,18 @@ def make_guanlan_search_tool(search_cache: CorpusCache, *, wiki: Path) -> Tool:
     return _GuanlanSearchTool()
 
 
-def _context_stats(agent: object, msgs: list) -> dict:
-    """会话上下文用量（喂 `/status` `/context`），口径**完全对齐** agentao `get_conversation_summary`。
+def _context_stats(agent: object) -> dict | None:
+    """会话上下文用量（喂 `/status` `/context`）：直接取 agentao 公开的 `get_context_usage()`（≥0.6.2）。
 
-    headline（`estimated_tokens`/`usage_percent`）走 `get_usage_stats(messages)`——messages-only 的本地
-    估算（或 Tier-1 API 真值），刻意不含 system/tools，使新会话显示 0、API 计数时已涵盖全部开销，与
-    agentao 一致、**不动**。但 `token_breakdown` 另用含 **system prompt + tools schema** 的输入重算：
-    系统提示不在 `agent.messages` 里、`get_usage_stats` 不传 `tools` 时 tools 分项恒 0，否则 `/context`
-    的 system/tools 分项被低报（codex 评审）。私有面（`_build_system_prompt`/`_plan_mode`/`to_openai_format`）
-    取不到或抛错时降级为 messages-only breakdown，绝不让自省崩。
+    headline（`estimated_tokens`/`usage_percent`）只计消息（或 API 真值），新会话为 0；`token_breakdown`
+    是下一次请求的本地估算，分 system / messages / tail / tools，故合计可与 headline 不同。历史快照由
+    上游自取（并发在飞 turn 追加消息不影响）。取数失败返回 None（前端显示「无数据」），绝不让自省崩。
     """
-    cm = agent.context_manager
-    stats = cm.get_usage_stats(msgs)  # headline 与 agentao 同口径（messages-only / api），保持不动
-    if not msgs:
-        return stats  # 空会话：三分项皆 0（镜像 get_conversation_summary 的 /new 复位）
     try:
-        tools_schema = agent.tools.to_openai_format(plan_mode=getattr(agent, "_plan_mode", False))
-        messages_with_system = [
-            {"role": "system", "content": agent._build_system_prompt()}
-        ] + msgs
-        # 仅重算 breakdown（含 system + tools），headline 不动——逐行镜像 agent.py 的取法。
-        stats["token_breakdown"] = cm.estimate_tokens_breakdown(
-            messages_with_system, tools=tools_schema
-        )
-    except Exception:  # noqa: BLE001 — 私有面缺失/变更则降级 messages-only breakdown，不崩自省
-        _logger.debug("精确 context breakdown 取数失败，降级 messages-only", exc_info=True)
-    return stats
+        return agent.get_context_usage()
+    except Exception:  # noqa: BLE001 — 用量只是展示，不连累 /info 其余字段
+        _logger.warning("上下文用量取数失败", exc_info=True)
+        return None
 
 
 def _is_canonical_uuid(s: object) -> bool:

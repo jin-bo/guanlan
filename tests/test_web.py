@@ -1943,40 +1943,6 @@ class _FakeToolRegistry:
     def list_tools(self) -> list:
         return list(self._tools)
 
-    def to_openai_format(self, plan_mode=False) -> list:
-        # 非空 schema：让 _context_stats 的 tools 分项被计入（验 tools 传进了 breakdown）。
-        return [{"type": "function", "function": {"name": t.name}} for t in self._tools]
-
-
-class _FakeContextManager:
-    """打桩 context_manager：估算口径镜像真 agentao——breakdown 区分 system/tools 是否计入，
-    headline（get_usage_stats）走 messages-only。逼出「context 取数须含 system+tools」的修复。"""
-
-    def __init__(self) -> None:
-        self.stats_calls: list[list] = []
-
-    def estimate_tokens_breakdown(self, messages, tools=None) -> dict:
-        has_system = any(m.get("role") == "system" for m in messages)
-        system = 50 if has_system else 0  # 系统提示计入与否：差 50（验 _build_system_prompt 被前置）
-        tool_tok = 30 if tools else 0  # tools schema 计入与否：差 30（验 to_openai_format 被传入）
-        msg_tok = 10 * len([m for m in messages if m.get("role") != "system"])
-        return {
-            "system": system, "messages": msg_tok,
-            "tools": tool_tok, "total": system + msg_tok + tool_tok,
-        }
-
-    def get_usage_stats(self, messages, tools=None) -> dict:
-        self.stats_calls.append(list(messages))
-        bd = self.estimate_tokens_breakdown(messages, tools=tools)  # headline: messages-only
-        return {
-            "estimated_tokens": bd["total"],
-            "token_count_source": "local",
-            "max_tokens": 1000,
-            "usage_percent": round(bd["total"] / 1000 * 100, 1),
-            "message_count": len(messages),
-            "token_breakdown": bd,
-        }
-
 
 class _FakeAgent:
     """打桩 agent：arun 把 user/assistant 入 messages（**dict 形态，镜像真 agent.messages**），
@@ -1990,14 +1956,12 @@ class _FakeAgent:
         self.permission_engine = _Recorder()
         self.tool_runner = _Recorder()
         self.skill_manager = _FakeSkillManager()
-        self.context_manager = _FakeContextManager()  # /context /status 自省（P4.4）
         # /tools 自省（P4.4）：默认桩工具 + 宿主 extra_tools（P5.1 的 guanlan_search 经此进 /tools，
         # 镜像真 agentao register_extra_tools 把构造期工具并入注册表）。
         self.tools = _FakeToolRegistry(
             _default_tools() + list(kwargs.get("extra_tools") or [])
         )
         self._model = kwargs.get("model")  # 省略 --model 时无 model 键 → None → get_current_model 兜底
-        self._plan_mode = False  # _context_stats 读它传给 to_openai_format（镜像真 agent）
         self.closed = False
         # P4.5：可写 turn 测试用——arun 内（executor 线程，镜像真 turn 写盘时机）跑此回调，
         # 经注入的 PolicyFileSystem（kwargs["filesystem"]）做结构化写、或直接写盘模拟 shell 旁路。
@@ -2032,8 +1996,22 @@ class _FakeAgent:
         if model is not None:
             self._model = model
 
-    def _build_system_prompt(self) -> str:
-        return "SYS"  # _context_stats 前置它入 messages_with_system（验 system 分项被计入）
+    def get_context_usage(self) -> dict:
+        # 镜像真 agentao ≥0.6.2：headline 只计消息，分项另含 system / tail / tools（空会话全 0）。
+        msg_tok = 10 * len(self.messages)
+        system, tail, tools = (50, 7, 30) if self.messages else (0, 0, 0)
+        return {
+            "estimated_tokens": msg_tok,
+            "token_count_source": "local",
+            "max_tokens": 1000,
+            "effective_max_tokens": 1000,
+            "usage_percent": round(msg_tok / 1000 * 100, 1),
+            "message_count": len(self.messages),
+            "token_breakdown": {
+                "system": system, "messages": msg_tok, "tail": tail, "tools": tools,
+                "total": system + msg_tok + tail + tools,
+            },
+        }
 
     def add_tool(self, tool, *, replace: bool = False) -> None:
         # 镜像真 Agentao.add_tool（replace 关键字）：P4.16 loop 作用域注入 update_goal 用。
@@ -2369,12 +2347,9 @@ def test_chat_info_live_full(chat_client) -> None:
     assert body["model"] == "fake-model"  # 省略 --model → get_current_model 兜底
     assert body["turns"] == 1
     assert body["messages"] == 2  # 1 user + 1 assistant
-    # context breakdown 含 system prompt + tools schema（codex P2 修复）：fake 下 system=50（_build_
-    # system_prompt 被前置）、tools=30（to_openai_format 被传入）、messages=2×10=20 → total=100；
-    # 而 headline（estimated_tokens/usage_percent）仍 messages-only（system/tools 不计、镜像 agentao）。
+    # context 原样转发 agentao 的 get_context_usage()；真 agent 的字段由 test_agentao_contract 钉住。
     bd = body["context"]["token_breakdown"]
-    assert bd["system"] == 50 and bd["tools"] == 30  # 关键：非 0（messages-only 取法会是 0）
-    assert bd["messages"] == 20 and bd["total"] == 100
+    assert bd == {"system": 50, "messages": 20, "tail": 7, "tools": 30, "total": 107}
     assert body["context"]["estimated_tokens"] == 20  # headline 仍 messages-only（system/tools 不计）
     assert body["context"]["usage_percent"] == 2.0
     # skills：active 含 guanlan-wiki；available 标 other-skill 未激活。
@@ -2384,10 +2359,24 @@ def test_chat_info_live_full(chat_client) -> None:
     assert avail["other-skill"]["active"] is False
     assert avail["other-skill"]["description"] == "desc:other-skill"
     # info 无副作用：agent.messages 未被 info 改动（仍恰 2 条：1 user + 1 assistant，
-    # 而非 `== self[:2]` 那种恒真比较）；get_usage_stats 也是拿快照、不回写 agent.messages。
+    # 而非 `== self[:2]` 那种恒真比较）。
     agent = captured["agents"][0]
     assert len(agent.messages) == 2
     assert [m["role"] for m in agent.messages] == ["user", "assistant"]
+
+
+def test_chat_info_survives_context_usage_failure(chat_client) -> None:
+    """用量取数抛错 → `context` 为 null，`/info` 其余字段照常返回。"""
+    client, captured = chat_client
+    _, done, _ = _chat(client, "问")
+
+    def boom():
+        raise RuntimeError("x")
+
+    captured["agents"][0].get_context_usage = boom
+    r = client.get(f"/api/chat/{done['conversation_id']}/info")
+    assert r.status_code == 200
+    assert r.json()["context"] is None and r.json()["messages"] == 2
 
 
 def test_chat_info_tools_blocked_static(chat_client) -> None:

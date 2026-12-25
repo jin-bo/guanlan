@@ -762,7 +762,7 @@ function renderSlashContext(c) {
   const bd = c.token_breakdown || {};
   return noteLines([
     t("slash.ctxEstimate", c.estimated_tokens, c.max_tokens, c.usage_percent),
-    t("slash.ctxBreakdown", bd.system ?? 0, bd.messages ?? 0, bd.tools ?? 0, bd.total ?? 0),
+    t("slash.ctxBreakdown", bd.system ?? 0, bd.messages ?? 0, bd.tail ?? 0, bd.tools ?? 0, bd.total ?? 0),
   ]);
 }
 

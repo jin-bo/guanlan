@@ -12,7 +12,7 @@ resolution-markers = [
 
 [[package]]
 name = "agentao"
-version = "0.6.1"
+version = "0.6.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anthropic" },
@@ -27,9 +27,9 @@ dependencies = [
     { name = "tree-sitter", marker = "sys_platform == 'win32'" },
     { name = "tree-sitter-powershell", marker = "sys_platform == 'win32'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/52/78/c00fb1a5d41e1a27c8dfef2dde91ac2f15a2a24920dc3c269b7e7adef78f/agentao-0.6.1.tar.gz", hash = "sha256:41afaad3cc66f364a08f102076ec0f7b6d0c0b7912b25dbfc1e1e8888a7f06b0", size = 1834051, upload-time = "2026-12-24T01:10:02.756Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/74/f5/beddfcf7943c1902d67d84b0215f9e81b887ec98b791f20e2998d5283bd4/agentao-0.6.2.tar.gz", hash = "sha256:c69316c591a2b794e40e61342398281202fab1a39146b96ab37ff5d253d1def5", size = 1837426, upload-time = "2026-12-25T10:02:23.112Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/9a/8b/94004b53a77c515c15a0bca91808d3a09e0d1013a4f1611fabb528f1ff2f/agentao-0.6.1-py3-none-any.whl", hash = "sha256:bb217a986811e35126929ab99f83aa81223c33cbedc9f8117a933a3851b6a5a5", size = 1616014, upload-time = "2026-12-24T01:10:00.787Z" },
+    { url = "https://files.pythonhosted.org/packages/59/f0/a8a51820d9576991bec95798b73732faee95febb01baf609fdb25dc754c1/agentao-0.6.2-py3-none-any.whl", hash = "sha256:8440fc3c2329e67330a0a422ca8800ca618dcad1221a9cba38d3701bb6440d02", size = 1618697, upload-time = "2026-12-25T10:02:20.824Z" },
 ]
 
 [package.optional-dependencies]
@@ -705,7 +705,7 @@ test = [
 
 [package.metadata]
 requires-dist = [
-    { name = "agentao", extras = ["cli"], specifier = ">=0.6.1,<0.7" },
+    { name = "agentao", extras = ["cli"], specifier = ">=0.6.2,<0.7" },
     { name = "anyio", marker = "extra == 'im'", specifier = ">=4.1" },
     { name = "anyio", marker = "extra == 'im-feishu'", specifier = ">=4.1" },
     { name = "anyio", marker = "extra == 'im-weixin'", specifier = ">=4.1" },

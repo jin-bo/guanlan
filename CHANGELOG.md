@@ -3,6 +3,16 @@
 本项目所有显著变更记录于此。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。版本号单一来源为 `guanlan/__init__.py`。
 
+## [未发布]
+
+### 变更
+
+- **agentao 升到 0.6.2**（依赖约束 `agentao[cli]>=0.6.2,<0.7`；`guanlan/web/chat_support.py`、`guanlan/web/conversation.py`）：Web 的上下文用量改用它新增的公开接口 `get_context_usage()`，不再拼私有方法；取数失败时 `context` 为 null，不影响 `/info` 其余字段。会话的正文流、确认、提问回调改经公开的 `SdkTransport(...)` 传入，不再替换私有属性，行为不变。随这版 `openai` SDK 下限抬到 1.97.2（且排除 1.99.0）；同一环境里钉了更旧 `openai` 的请先升级。
+
+### 修复
+
+- **`/context` 的分项漏计附加内容**：已激活技能的说明与待办附在每次请求末尾，不在系统提示和历史里，此前分项与合计都没算它（技能正文已在历史里时，这里只是一段简短指向；不在时是全文）。现在单列「附加（技能 / 待办）」一项并计入合计。
+
 ## [0.1.48] - 2026-12-24
 
 ### 变更

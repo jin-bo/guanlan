@@ -26,8 +26,7 @@ from agentao.host import CancellationToken
 
 from .defaults import CONFIRM_MODES, DEFAULT_CONFIRM_TIMEOUT, WEB_MODES
 from agentao.cli.goal_state import GoalState, GoalStatus, budget_summary
-from agentao.embedding.compat import build_compat_transport
-from agentao.transport import AgentEvent, EventType, gate_note
+from agentao.transport import AgentEvent, EventType, SdkTransport, gate_note
 from agentao.tools.goal import UpdateGoalTool
 
 from ..gate import REPAIR_PROMPT, _render_violations
@@ -406,16 +405,14 @@ class Conversation:
 
         # transport 在构造期冻结三类回调：token 流式（LLM_TEXT→chunk，事后改属性是死代码）、
         # P4.15a confirm（ASK → 经 SSE 弹给人、阻塞回传布尔）、P4.15b ask_user（模型提问）。
-        transport = build_compat_transport(
-            llm_text_callback=self._on_token,
-            confirmation_callback=self._confirm_tool_cb,  # P4.15a：ASK → confirm_tool
+        # ask_user 会按回调签名转发结构化提示（header/options/multiple/allow_custom，§9）。
+        transport = SdkTransport(
+            on_event=self._on_llm_text,
+            confirm_tool=self._confirm_tool_cb,  # P4.15a：ASK → confirm_tool
+            ask_user=self._ask_user_cb,  # P4.15b
         )
-        # P4.15b：compat 的 `_ask` 只转发 `question`、丢结构化提示（options/header/multiple/
-        # allow_custom）。直接把 `SdkTransport._ask_user` 换成我们的富回调——`invoke_ask_user_callback`
-        # 会反射回调签名、把它能收的结构化字段按关键字转发（agentao 文档化的 ask_user 结构化面，§9）。
-        transport._ask_user = self._ask_user_cb
         # 上下文压缩进度（agentao 0.5.12 起）：`subscribe` 是 SdkTransport 的公开旁听口，与上面
-        # compat 冻进去的 on_event（token 流）并行、互不替换。transport 与 agent 同寿，不必退订。
+        # 冻进去的 on_event（token 流）并行、互不替换。transport 与 agent 同寿，不必退订。
         transport.subscribe(self._on_agent_event)
         opts: dict = dict(
             working_directory=kb,
@@ -598,6 +595,11 @@ class Conversation:
         """transport 固定回调，**在 arun 的 executor 线程里跑**；lock 串行化同会话各 turn，单槽无竞态。"""
         if self._emit is not None:
             self._emit("token", chunk)
+
+    def _on_llm_text(self, event: AgentEvent) -> None:
+        """transport 的 `on_event`：只取正文 token；其余事件由旁听口 `_on_agent_event` 处理。"""
+        if event.type == EventType.LLM_TEXT:
+            self._on_token(event.data.get("chunk", ""))
 
     def _on_agent_event(self, event: AgentEvent) -> None:
         """transport 旁听回调（executor 线程）：只转三类事件——上下文压缩起止 → `compaction` 帧，
@@ -1842,12 +1844,11 @@ class Conversation:
     def info(self) -> dict:
         """会话级只读自省（喂 `/status /context /skills /tools /mode`，决策P4.4-2）。
 
-        只读 agentao 文档化自省面（`get_current_model`/`context_manager.get_usage_stats`/
+        只读 agentao 文档化自省面（`get_current_model`/`get_context_usage`/
         `skill_manager`/`tools.list_tools`），**不改任何 agent 状态、不试调工具、零 LLM**。
-        先把 `messages` 拍成快照（`list(...)`）再用：避免与并发在飞 turn 追加消息时
-        `get_usage_stats` 边迭代边被改大小。端点经 `to_thread` 卸载调用（token 估算非廉价）。
+        `get_context_usage` 自取一份 `messages` 快照，并发在飞 turn 追加消息不影响它。
+        端点经 `to_thread` 卸载调用（token 估算非廉价）。
         """
-        msgs = list(self.agent.messages)  # 快照：隔离并发 turn 对 agent.messages 的追加
         sm = self.agent.skill_manager
         active = sm.get_active_skills()  # name -> {...}
         skills = {
@@ -1884,10 +1885,9 @@ class Conversation:
             # P4.16：当前目标快照（None=无目标）。喂 `/goal show` + 断线/重启重渲染横幅与「恢复」按钮
             # （§8.3）；重启后盘上 active 目标显示为「可恢复」、不自动续（决策P4.16-7）。
             "goal": self.goal_snapshot(),
-            "messages": len(msgs),
-            # context：headline（messages-only / api）+ 含 system prompt & tools schema 的精确 breakdown，
-            # 完全对齐 agentao get_conversation_summary（否则 system/tools 分项被低报，codex 评审）。
-            "context": _context_stats(self.agent, msgs),
+            "messages": len(self.agent.messages),
+            # context：headline（messages-only / api）+ system / messages / tail / tools 分项；取不到为 None。
+            "context": _context_stats(self.agent),
             "skills": skills,
             "tools": tools,
         }
