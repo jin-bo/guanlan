@@ -768,7 +768,6 @@ def test_skill_loaded_note_is_a_whole_reminder_user_message(real_kb, monkeypatch
 def test_private_agentao_imports_we_depend_on_still_resolve() -> None:
     """几处**私有**依赖：都带 docstring 说明理由，但上游改名时必须立刻有人知道。"""
     from agentao._env import safe_load_dotenv  # noqa: F401  runtime.drop_poisoned_api_keys
-    from agentao.embedding.compat import build_compat_transport  # noqa: F401
     from agentao.llm._stream_response import WIRE_CARRIER_KEYS  # noqa: F401
     from agentao.runtime.model import purge_thinking_artifacts  # noqa: F401
     from agentao.cli.run import _parse_spec_text  # noqa: F401  runtime.run_spec_text 的契约用例
@@ -818,11 +817,52 @@ def test_load_project_instructions_is_public_and_falls_back(tmp_path) -> None:
     assert load_project_instructions(tmp_path).strip() == "agentao"
 
 
-def test_compat_transport_still_exposes_the_ask_user_seam(real_conv) -> None:
-    """P4.15b 把 `SdkTransport._ask_user` 换成富回调——这个接缝还在，且我们换上去了。"""
+def test_transport_callbacks_reach_the_conversation(real_conv, monkeypatch) -> None:
+    """正文 token、确认、提问三类回调都经公开的 `SdkTransport(...)` 接到会话；提问的结构化提示不丢。"""
+    from agentao.transport import AgentEvent, EventType
+
+    frames: list = []
+    asked: list = []
+
+    def fake_interaction(kind, event, envelope):
+        asked.append((kind, event, envelope))
+        return "answered", "乙"
+
+    monkeypatch.setattr(real_conv, "_run_interaction", fake_interaction)
+    real_conv._emit = lambda kind, data: frames.append((kind, data))
     transport = real_conv.agent.transport
-    assert hasattr(transport, "_ask_user")
-    assert transport._ask_user == real_conv._ask_user_cb
+    try:
+        transport.emit(AgentEvent(EventType.LLM_TEXT, {"chunk": "正文"}))
+        answer = transport.ask_user(
+            "选哪个", header="标题", options=["甲", "乙"], multiple=True, allow_custom=False
+        )
+    finally:
+        real_conv._emit = None
+    assert [f for f in frames if f[0] == "token"] == [("token", "正文")]
+    assert answer == "乙"
+    kind, event, env = asked[0]
+    assert (kind, event) == ("ask", "ask_request")
+    assert (env["question"], env["header"], env["options"], env["multiple"], env["allow_custom"]) == (
+        "选哪个", "标题", ["甲", "乙"], True, False,
+    )
+    assert transport._confirm_tool == real_conv._confirm_tool_cb
+
+
+def test_context_usage_has_the_fields_the_web_shows(real_conv) -> None:
+    """`/context` `/status` 直接转发 `get_context_usage()`：前端读的键都在，待办计入 tail。"""
+    empty = real_conv.info()["context"]
+    assert empty["estimated_tokens"] == 0
+    assert set(empty["token_breakdown"].values()) == {0}
+
+    real_conv.agent.messages.append({"role": "user", "content": "你好"})
+    # tail 是否已有内容取决于本机装没装技能（CI 没装），故比较加待办前后的差，不断言初值。
+    tail_before = real_conv.info()["context"]["token_breakdown"]["tail"]
+    real_conv.agent.todo_tool.execute(todos=[{"content": "核对来源", "status": "pending"}])
+    usage = real_conv.info()["context"]
+    assert usage["max_tokens"] > 0 and usage["usage_percent"] >= 0
+    bd = usage["token_breakdown"]
+    assert bd["system"] > 0 and bd["messages"] > 0 and bd["tail"] > tail_before and bd["tools"] > 0
+    assert bd["total"] == bd["system"] + bd["messages"] + bd["tail"] + bd["tools"]
 
 
 def test_filesystem_protocol_is_publicly_exported() -> None:

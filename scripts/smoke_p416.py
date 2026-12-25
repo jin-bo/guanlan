@@ -76,21 +76,6 @@ class _SkillMgr:
         return ""
 
 
-class _Ctx:
-    """打桩 context_manager：/context·/status 取用量（messages-only headline，对齐 agentao）。"""
-
-    def estimate_tokens_breakdown(self, messages, tools=None) -> dict:
-        msg_tok = 10 * len([m for m in messages if m.get("role") != "system"])
-        return {"system": 0, "messages": msg_tok, "tools": 30 if tools else 0,
-                "total": msg_tok + (30 if tools else 0)}
-
-    def get_usage_stats(self, messages, tools=None) -> dict:
-        bd = self.estimate_tokens_breakdown(messages, tools=tools)
-        return {"estimated_tokens": bd["total"], "token_count_source": "local",
-                "max_tokens": 1000, "usage_percent": round(bd["total"] / 1000 * 100, 1),
-                "message_count": len(messages), "token_breakdown": bd}
-
-
 class _Tool:
     """打桩工具：带 /tools 自省所需的 name/description/is_read_only（只读放行、不被标灰）。"""
 
@@ -130,9 +115,6 @@ class _Reg:
     def list_tools(self) -> list:
         return list(self._tools)
 
-    def to_openai_format(self, plan_mode=False) -> list:
-        return [{"type": "function", "function": {"name": t.name}} for t in self._tools]
-
 
 def _extract_objective(msg: str) -> str:
     """从续跑/收尾 prompt 抠出 objective（嵌在 `<goal>…</goal>`），首轮 prompt=裸 objective。"""
@@ -153,7 +135,6 @@ class _GoalAgent:
         self.permission_engine = _Recorder()
         self.tool_runner = _Recorder()
         self.skill_manager = _SkillMgr()
-        self.context_manager = _Ctx()
         self.tools = _Reg([_Tool("read_file"), _Tool("guanlan_search")])
         self._model = opts.get("model")
         self._plan_mode = False
@@ -162,8 +143,15 @@ class _GoalAgent:
     def get_current_model(self) -> str:
         return self._model or "smoke-model"
 
-    def _build_system_prompt(self) -> str:
-        return "SYS"
+    def get_context_usage(self) -> dict:
+        # /context·/status 取用量（镜像 agentao ≥0.6.2 的公开接口）。
+        n = 10 * len(self.messages)
+        tools = 30 if self.messages else 0
+        return {"estimated_tokens": n, "token_count_source": "local",
+                "max_tokens": 1000, "effective_max_tokens": 1000,
+                "usage_percent": round(n / 1000 * 100, 1), "message_count": len(self.messages),
+                "token_breakdown": {"system": 0, "messages": n, "tail": 0, "tools": tools,
+                                    "total": n + tools}}
 
     def add_tool(self, tool, *, replace: bool = False) -> None:
         self.tools.add(tool, replace=replace)
