@@ -849,16 +849,19 @@ def test_transport_callbacks_reach_the_conversation(real_conv, monkeypatch) -> N
 
 
 def test_context_usage_has_the_fields_the_web_shows(real_conv) -> None:
-    """`/context` `/status` 直接转发 `get_context_usage()`：前端读的键都在，已激活技能的附加内容计入 tail。"""
+    """`/context` `/status` 直接转发 `get_context_usage()`：前端读的键都在，待办计入 tail。"""
     empty = real_conv.info()["context"]
     assert empty["estimated_tokens"] == 0
     assert set(empty["token_breakdown"].values()) == {0}
 
     real_conv.agent.messages.append({"role": "user", "content": "你好"})
+    # tail 是否已有内容取决于本机装没装技能（CI 没装），故比较加待办前后的差，不断言初值。
+    tail_before = real_conv.info()["context"]["token_breakdown"]["tail"]
+    real_conv.agent.todo_tool.execute(todos=[{"content": "核对来源", "status": "pending"}])
     usage = real_conv.info()["context"]
     assert usage["max_tokens"] > 0 and usage["usage_percent"] >= 0
     bd = usage["token_breakdown"]
-    assert bd["system"] > 0 and bd["messages"] > 0 and bd["tail"] > 0 and bd["tools"] > 0
+    assert bd["system"] > 0 and bd["messages"] > 0 and bd["tail"] > tail_before and bd["tools"] > 0
     assert bd["total"] == bd["system"] + bd["messages"] + bd["tail"] + bd["tools"]
 
 
