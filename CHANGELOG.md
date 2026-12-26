@@ -3,6 +3,12 @@
 本项目所有显著变更记录于此。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。版本号单一来源为 `guanlan/__init__.py`。
 
+## [未发布]
+
+### 新增
+
+- **一键入库可跳过入库失败的篇目**（#295，`guanlan/oneclick.py`）：某一篇一直失败时，以前只能反复重试或放弃整个任务，后面的篇目和新的导入都被挡住。现在 `guanlan import --resume --skip-failed` 或 Web 暂停卡上的「跳过失败篇并继续」会跳过它、接着入后面的；完成时列出跳过的篇目和补入命令。失败仍默认暂停，不自动跳过；失败时已写下的 wiki 内容不会撤回，请跑一次 `guanlan check`。
+
 ## [0.1.50] - 2026-12-26
 
 ### 新增

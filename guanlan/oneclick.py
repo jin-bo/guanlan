@@ -18,6 +18,7 @@ import hashlib
 import json
 import re
 import shutil
+import shlex
 import signal
 import sys
 import threading
@@ -513,7 +514,7 @@ def progress_info(root: Path, task: dict) -> dict:
         current = {"index": cur_idx + 1, "raw": it.get("raw"), "chars": it.get("chars"), "elapsed_seconds": round(cur_elapsed)}
         if task.get("kind") == "batch" and isinstance(it.get("doc"), int):
             current["doc"] = it["doc"] + 1  # 第几份原件（P4.32），与 `docs_total` 配对显示
-    left = [it for it in items if it.get("state") != "done"]
+    left = [it for it in items if it.get("state") not in ("done", "skipped")]
     rate = _rate(items)
     basis = "task"
     if rate is None:
@@ -522,7 +523,7 @@ def progress_info(root: Path, task: dict) -> dict:
     eta = 0.0
     default = FLASH_DEFAULT_ITEM_SECONDS if is_flash_task(task) else DEFAULT_ITEM_SECONDS
     for i, it in enumerate(items):
-        if it.get("state") == "done":
+        if it.get("state") in ("done", "skipped"):
             continue
         est = rate * (it.get("chars") or 0) if rate is not None else float(default)
         eta += max(0.0, est - cur_elapsed) if i == cur_idx else est
@@ -532,6 +533,7 @@ def progress_info(root: Path, task: dict) -> dict:
     out = {
         "total": total,
         "done": done,
+        "skipped": total - done - len(left),
         "remaining": len(left),
         "current": current,
         "elapsed_seconds": round(spent + cur_elapsed),
@@ -1421,16 +1423,25 @@ def resume(
     ingest: IngestFn,
     should_pause: Callable[[], bool] = lambda: False,
     overwrite: bool = False,
+    skip_failed: bool = False,
 ) -> tuple[int, dict]:
     """继续（**调用方持锁**）：从清单读出断点，逐项判定跳过/重入/停下。
 
     `overwrite=True`：暂停后复检发现其余目标变成「可覆盖」（只可能是旧一键入库任务写下的同一组文件）时，
     继续可以补给覆盖确认；它只放宽 overwritable，「冲突」照样拒绝。
+    `skip_failed=True`（#295）：把入库失败的篇目记为 `skipped`，本任务不再入它们，从后面接着入。
     """
     task = load_task(root, task_id)
     log = TaskLog(root, task_id, emit)
     if task.get("state") != "paused":
         raise OneClickError(f"任务 {task_id} 当前状态为 {task.get('state')}，不能继续。")
+    if skip_failed:
+        failed = [it for it in task["items"] if it.get("state") == "failed"]
+        if not failed:  # 用户暂停、落盘失败等：没有可跳过的，不悄悄当成普通续跑
+            raise OneClickError("本任务没有入库失败的篇目，无从跳过；直接继续即可。")
+        for it in failed:
+            it["state"] = "skipped"
+            log(f"⏭ 按要求跳过 {it['raw']}（入库失败）")
     pc = None
     if overwrite and not task.get("overwrite"):
         pc = precheck(root, task)
@@ -1603,6 +1614,21 @@ def _execute(
         raise
 
 
+_SKIP_HINT = "命令行：`guanlan import --resume --skip-failed`"
+
+
+def _skipped_lines(task: dict) -> list[str]:
+    """跳过的篇目与补入命令（#295）：完成时的日志、`--status` 与回执共用。没有跳过的 → 空。"""
+    skipped = [it["raw"] for it in task.get("items", []) if it.get("state") == "skipped"]
+    if not skipped:
+        return []
+    flag = "--flash " if is_flash_task(task) else ""
+    return [
+        f"已跳过 {len(skipped)} 篇入库失败的（失败时写下的 wiki 内容不会撤回，请先运行 `guanlan check`）；补入：",
+        *(f"  guanlan ingest {flag}{shlex.quote(raw)}" for raw in skipped),
+    ]
+
+
 def _ingest_items(
     root: Path, task: dict, *, log: TaskLog, ingest: IngestFn, should_pause: Callable[[], bool]
 ) -> tuple[int, dict]:
@@ -1615,6 +1641,8 @@ def _ingest_items(
     started = time.monotonic()
     wiki_now: dict[str, tuple[int, int]] | None = None  # 上一篇入库后的 wiki/ 状态（持锁、篇间无人写）
     for k, it in enumerate(items, 1):
+        if it.get("state") == "skipped":  # 用户已选择不入这篇：raw/ 文件被改动或删除也不再拦（#295）
+            continue
         raw_path = root / it["raw"]
         cur = sha256_file(raw_path)
         if cur != it.get("sha256"):
@@ -1646,14 +1674,14 @@ def _ingest_items(
             raise
         except Exception as exc:  # 不留 running：否则 Web 卡在「入库中」、放弃也被拒，只能等重启恢复
             it["state"] = "failed"
-            _pause(root, task, log, f"[{k}/{n}] {it['raw']} 入库异常（{type(exc).__name__}: {exc}），已暂停；处理后继续会从这一篇重试")
+            _pause(root, task, log, f"[{k}/{n}] {it['raw']} 入库异常（{type(exc).__name__}: {exc}），已暂停；处理后继续会从这一篇重试，也可跳过它（{_SKIP_HINT}）")
             raise
         took = time.monotonic() - t0
         it.update(finished=_now(), seconds=round(took, 1), exit_code=rc)
         if rc != EXIT_OK:
             it["state"] = "failed"
             why = f"：Agentao {agent_errors[-1].rstrip('。.')}。" if agent_errors else "，"
-            _pause(root, task, log, f"[{k}/{n}] {it['raw']} 入库失败（退出码 {rc}）{why}已暂停；处理后继续会从这一篇重试")
+            _pause(root, task, log, f"[{k}/{n}] {it['raw']} 入库失败（退出码 {rc}）{why}已暂停；处理后继续会从这一篇重试，也可跳过它（{_SKIP_HINT}）")
             return rc, task
         it["state"] = "done"
         save_task(root, task)  # 先记完成再做统计：统计期间被中断不至于把已入库的这篇打回重跑
@@ -1672,7 +1700,10 @@ def _ingest_items(
     task.pop("reason", None)
     task["links_after"] = _broken_links(root)
     save_task(root, task)
-    log(f"✓ 一键入库完成：{n} {_unit(task)}")
+    done = sum(1 for it in items if it.get("state") == "done")
+    log(f"✓ 一键入库完成：{done} {_unit(task)}")
+    for line in _skipped_lines(task):
+        log(line)
     lb, la = task.get("links_before"), task.get("links_after")
     if lb is not None and la is not None:
         log(f"断链：入库前 {lb} 处 → 入库后 {la} 处" + ("；可运行 `guanlan heal --dry-run` 查看可补的页面" if la else ""))
@@ -1734,6 +1765,7 @@ def summary_lines(task: dict, *, detail: bool = False, root: Path | None = None)
                 f"  耗时：已用 {_fmt_duration(pi['elapsed_seconds'])} · 预计剩余约 {_fmt_duration(pi['eta_seconds'])}"
                 f"（{pi['remaining']} 篇）"
             )
+    lines += ["  " + line for line in _skipped_lines(task)]
     if task.get("reason"):
         lines.append(f"  说明：{task['reason']}")
     pc = task.get("precheck") or {}
@@ -1948,6 +1980,7 @@ def import_entrypoint(
     toc_review: bool = True,
     toc_reviewer: TocReviewer | None = None,
     flash: bool = False,
+    skip_failed: bool = False,
 ) -> int:
     """`guanlan import` 的单一落地。`ingest` / `interactive` / `toc_reviewer` 供测试注入。
 
@@ -1973,6 +2006,7 @@ def import_entrypoint(
             toc_review=toc_review,
             toc_reviewer=toc_reviewer,
             flash=flash,
+            skip_failed=skip_failed,
         )
     except Exception as exc:  # 意外异常（任务已就地暂停）：--json 照样给一份 JSON，再原样上抛
         if json_output and not _JSON_OUT["emitted"]:
@@ -2003,6 +2037,7 @@ def _import_main(
     toc_review: bool = True,
     toc_reviewer: TocReviewer | None = None,
     flash: bool = False,
+    skip_failed: bool = False,
 ) -> int:
     modes = sum(bool(x) for x in (src, do_resume, status, do_cancel))
     if modes != 1:
@@ -2013,6 +2048,9 @@ def _import_main(
         return EXIT_USAGE
     if flash and not src:  # 模式在确认时写进任务清单，续跑沿用；不让 `--resume --flash` 中途换深度
         _stderr("--flash 只能与 `import <文件或目录>` 同用；续跑沿用任务确认时的模式。")
+        return EXIT_USAGE
+    if skip_failed and not do_resume:
+        _stderr("--skip-failed 只能与 --resume 同用。")
         return EXIT_USAGE
     try:
         root = require_kb_root(root_dir, writable=not status)
@@ -2037,7 +2075,13 @@ def _import_main(
             return _cli_cancel(root, json_output)
         if do_resume:
             return _cli_resume(
-                root, json_output, run_ingest_fn, overwrite=overwrite, yes=yes, interactive=interactive
+                root,
+                json_output,
+                run_ingest_fn,
+                overwrite=overwrite,
+                yes=yes,
+                interactive=interactive,
+                skip_failed=skip_failed,
             )
         return _cli_import(
             root,
@@ -2147,6 +2191,7 @@ def _cli_resume(
     overwrite: bool = False,
     yes: bool = False,
     interactive: bool = False,
+    skip_failed: bool = False,
 ) -> int:
     with acquire(root, "cli: import --resume") as lock:
         _recover_if_owner(root, lock)
@@ -2156,12 +2201,17 @@ def _cli_resume(
             return EXIT_USAGE
         state = task["state"]
         if state == "paused":
-            code, task = _run_with_pause(resume, root, task["task_id"], overwrite=overwrite, emit=_progress, ingest=ingest)
+            code, task = _run_with_pause(
+                resume, root, task["task_id"], overwrite=overwrite, skip_failed=skip_failed, emit=_progress, ingest=ingest
+            )
             _receipt(task, json_output)
             return code
         if state != "awaiting_confirm":
             _stderr("\n".join(summary_lines(task)))
             _stderr("该任务不是「等待确认」或「已暂停」状态，无法继续。")
+            return EXIT_USAGE
+        if skip_failed:
+            _stderr("任务还在等待确认，没有可跳过的失败篇目；请去掉 --skip-failed。")
             return EXIT_USAGE
     # 等待确认：与 `import <file>` 的确认同一口径（问答期间不持锁；确认本身在锁内复检）
     pc = precheck(root, task)  # 现查（只读、不落清单）：存下的预检可能已过时；确认时仍在锁内复检

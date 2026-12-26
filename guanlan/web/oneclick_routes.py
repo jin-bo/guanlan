@@ -93,6 +93,7 @@ class OneClickBody(ImportOptions):
 
 class ConfirmBody(BaseModel):
     overwrite: bool = False
+    skip_failed: bool = False  # 只用于继续：跳过入库失败的那篇（#295）
     flash: bool = False  # P5.6：逐篇快速收录；确认时写进任务清单，续跑沿用
 
 
@@ -445,7 +446,13 @@ def register(
         def _run(emit) -> int:
             _recover_in_job()  # 原执行者已退出的 running → paused
             code, _task = resume(
-                root, task_id, emit=emit, ingest=_ingest, should_pause=flag.is_set, overwrite=bool(body and body.overwrite)
+                root,
+                task_id,
+                emit=emit,
+                ingest=_ingest,
+                should_pause=flag.is_set,
+                overwrite=bool(body and body.overwrite),
+                skip_failed=bool(body and body.skip_failed),
             )
             return code
 

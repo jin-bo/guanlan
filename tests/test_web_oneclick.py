@@ -150,6 +150,21 @@ def test_failure_pauses_then_resume(kb, fake_convert, monkeypatch):
     assert fake.calls == ["raw/书/书-01-第1章.md", "raw/书/书-02-第2章.md", "raw/书/书-02-第2章.md", "raw/书/书-03-第3章.md"]
 
 
+def test_failure_pauses_then_skip(kb, fake_convert, monkeypatch):
+    """#295：Web「跳过失败篇并继续」。"""
+    fake = FakeIngest(fail={"raw/书/书-02-第2章.md"})
+    monkeypatch.setattr(oneclick_routes, "run_ingest", fake)
+    with TestClient(create_app(kb)) as client:
+        tid = _prepare(client)["task_id"]
+        _wait(client, client.post(f"/api/oneclick/{tid}/confirm", json={}).json()["job_id"])
+        job = _wait(client, client.post(f"/api/oneclick/{tid}/resume", json={"skip_failed": True}).json()["job_id"])
+        assert job["exit_code"] == 0
+        assert [it["state"] for it in client.get(f"/api/oneclick/{tid}").json()["items"]] == ["done", "skipped", "done"]
+        rows = client.get("/api/tasks").json()["recent"]
+        assert next(r for r in rows if r["id"] == tid)["skipped"] == ["raw/书/书-02-第2章.md"]
+    assert fake.calls == ["raw/书/书-01-第1章.md", "raw/书/书-02-第2章.md", "raw/书/书-03-第3章.md"]
+
+
 def test_pause_takes_effect_between_items(kb, fake_convert, monkeypatch):
     gate = threading.Event()
     fake = FakeIngest(gate=gate)
