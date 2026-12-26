@@ -4563,11 +4563,26 @@ def test_chat_writable_turn_subject_to_423(chat_env) -> None:
             app.state.write_gate.exit_writable()
 
 
+def _lock_wait_signal(gate) -> threading.Event:
+    """可写 turn 试锁失败、开始阻塞等写锁时置位。
+
+    等固定时长再断言不可靠：机器慢时请求可能还没走到取锁那一步，锁就被测试放掉，等待根本没发生。"""
+    waiting = threading.Event()
+    acquire_thunk = gate.acquire_thunk
+
+    def signalling(*args, **kwargs):
+        waiting.set()
+        return acquire_thunk(*args, **kwargs)
+
+    gate.acquire_thunk = signalling
+    return waiting
+
+
 def _stream_frames_in_thread(client, body, frames):
     """后台线程里跑一轮 chat，结束后把 `(event, payload)` 全部追加进 `frames`。
 
     注：TestClient 会把整条 SSE 流缓冲到结束才交出来，读不到「流到一半」的帧；需要断言时序的用例
-    靠「线程是否已结束」判断本轮是否卡在写锁上，帧顺序在流结束后整体核对。"""
+    用 `_lock_wait_signal` 判断本轮是否已在等写锁，帧顺序在流结束后整体核对。"""
 
     def run():
         with client.stream("POST", "/api/chat", json=body) as resp:
@@ -4591,15 +4606,16 @@ def test_writable_turn_announces_wait_for_background_task(chat_env) -> None:
     with TestClient(app) as client:
         gate = app.state.write_gate
         gate.describe_writer = lambda: brief
+        waiting = _lock_wait_signal(gate)
         gate.write_lock.acquire()  # 模拟后台任务正持写锁
         frames: list = []
         try:
             th = _stream_frames_in_thread(client, {"message": "写点东西"}, frames)
-            th.join(timeout=0.5)
+            assert waiting.wait(timeout=30)
             assert th.is_alive()  # 锁还在别人手里：本轮卡在取锁上
         finally:
             gate.write_lock.release()
-        th.join(timeout=5)
+        th.join(timeout=30)
     assert not th.is_alive()
     waits = [p for e, p in frames if e == "waiting_for_task"]
     assert waits == [{"waiting": True, "task": brief}, {"waiting": False}]
@@ -4658,16 +4674,17 @@ def test_write_block_arising_while_waiting_for_lock(chat_env) -> None:
     with TestClient(app) as client:
         gate = app.state.write_gate
         gate.write_blocked = lambda: blocked[0]
+        waiting = _lock_wait_signal(gate)
         gate.write_lock.acquire()
         frames: list = []
         try:
             th = _stream_frames_in_thread(client, {"message": "写点东西"}, frames)
-            th.join(timeout=0.5)
+            assert waiting.wait(timeout=30)
             assert th.is_alive()
             blocked[0] = True
         finally:
             gate.write_lock.release()
-        th.join(timeout=5)
+        th.join(timeout=30)
         assert not th.is_alive()
         assert gate.write_lock.acquire(blocking=False)  # 本轮没把锁留在手里
         gate.write_lock.release()
@@ -4683,17 +4700,18 @@ def test_stop_while_waiting_takes_effect_after_lock(chat_env) -> None:
         _, done, _ = _chat(client, "建会话")  # 锁空闲时先建好会话，拿到 id
         cid = done["conversation_id"]
         gate = app.state.write_gate
+        waiting = _lock_wait_signal(gate)
         gate.write_lock.acquire()
         frames: list = []
         try:
             th = _stream_frames_in_thread(client, {"message": "写点东西", "conversation_id": cid}, frames)
-            time.sleep(0.3)  # 让本轮进到取锁等待
+            assert waiting.wait(timeout=30)  # 本轮已进到取锁等待
             assert client.post(f"/api/chat/{cid}/stop").status_code == 200
             th.join(timeout=0.3)
             assert th.is_alive()  # 停止只记了待停：锁没拿到，本轮还没收尾
         finally:
             gate.write_lock.release()
-        th.join(timeout=5)
+        th.join(timeout=30)
     kinds = [e for e, _ in frames]
     assert "waiting_for_task" in kinds
     assert "stopped" in kinds and "done" not in kinds
