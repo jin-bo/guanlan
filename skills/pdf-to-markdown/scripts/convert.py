@@ -78,6 +78,10 @@ class BackendFailed(Exception):
     """The backend ran but did not produce usable output — try the next tier."""
 
 
+class BackendRequired(Exception):
+    """The backend the user explicitly configured failed — stop, do not try another tier."""
+
+
 # Garbled text layer (P4.30.1 §3). Some publishers embed fonts with a private encoding:
 # Latin letters and digits in the text layer read `犐犆犛` for "ICS", `犌犅／犜` for "GB/T",
 # or come out as bare glyph names such as `/G21`. Text-layer extraction copies that
@@ -224,6 +228,9 @@ def mineru_major_version() -> int | None:
 
 # How often to poll `mineru server status --json` while the local engine starts.
 ENGINE_POLL_INTERVAL = 3.0
+# A self-hosted parse service is somebody else's process: MinerU only probes it, nothing is
+# loading here. Long enough for a few probes (retried after 5, 10, ... seconds), no longer.
+SELF_HOSTED_WAIT = 30.0
 
 
 def mineru_server_status() -> dict:
@@ -256,7 +263,8 @@ def local_engine_state(status: dict) -> tuple[str, list[str], str]:
       ready    — the local engine is healthy and lists at least one tier;
       disabled — parse_server.local.mode is disabled: only flash runs locally,
                  so waiting cannot help;
-      failed   — a managed engine used up its restart attempts;
+      failed   — a managed engine used up its restart attempts, or a self-hosted
+                 service rejected the API key;
       starting — anything else (server or engine still booting): worth waiting.
     """
     if status.get("status") == "starting":
@@ -278,17 +286,31 @@ def local_engine_state(status: dict) -> tuple[str, list[str], str]:
     if (error and not local.get("starting") and mode == "managed" and max_restarts
             and (local.get("restart_count") or 0) >= max_restarts):
         return "failed", tiers, reason
+    if mode == "self_hosted" and error == "invalid_api_key":
+        return "failed", tiers, reason
     return "starting", tiers, reason
+
+
+def self_hosted_mode(status: dict) -> bool:
+    """True when the user pointed MinerU at their own parse service."""
+    local = (status.get("parse_server") or {}).get("local") or {}
+    return local.get("mode") == "self_hosted"
 
 
 def wait_for_engine(timeout: float, *, sleep=None, clock=None) -> tuple[str, list[str], str]:
     """Poll the server status until the local engine is ready, disabled or failed, or
-    `timeout` seconds pass. Returns the last `local_engine_state`."""
+    `timeout` seconds pass (at most SELF_HOSTED_WAIT once the engine turns out to be a
+    self-hosted service). Returns the last `local_engine_state`."""
     sleep = sleep or time.sleep
     clock = clock or time.monotonic
     deadline = clock() + timeout
+    capped = False
     while True:
-        state, tiers, reason = local_engine_state(mineru_server_status())
+        status = mineru_server_status()
+        if not capped and self_hosted_mode(status):
+            capped = True
+            deadline = min(deadline, clock() + SELF_HOSTED_WAIT)
+        state, tiers, reason = local_engine_state(status)
         if state != "starting" or clock() >= deadline:
             return state, tiers, reason
         sleep(ENGINE_POLL_INTERVAL)
@@ -346,7 +368,35 @@ def _normalize_error(payload: dict) -> dict:
 
 
 def run_mineru_v4(input_path: Path, output_dir: Path, args) -> Path:
-    """MinerU 4.x: `mineru parse` via the local document-library service."""
+    """MinerU 4.x parse. When the user configured a self-hosted parse service, any failure to
+    parse a PDF/image with it is final (BackendRequired): silently handing back flash, marker
+    or pypdf text would hide that their service was never used."""
+    try:
+        return _parse_mineru_v4(input_path, output_dir, args)
+    except BackendFailed as e:
+        if not _wants_quality(input_path, args):
+            raise
+        status = mineru_server_status()
+        if not self_hosted_mode(status):
+            raise
+        # `mineru parse` only says "no engine available"; the probe knows why (refused, 503, ...).
+        state, _, probe = local_engine_state(status)
+        raise BackendRequired(
+            f"{e}{f' [service probe: {probe}]' if state != 'ready' else ''}. MinerU is set to a self-hosted parse service "
+            "(parse_server.local.mode=self_hosted), so no other parser was tried. Check it with "
+            "`mineru server status --json`; after changing its URL or API key, wait about 30s "
+            "for MinerU to probe it again. To parse without it, choose another backend "
+            "explicitly (e.g. --backend marker) or change parse_server.local.mode") from e
+
+
+def _wants_quality(input_path: Path, args) -> bool:
+    """Whether this parse needs the local quality engine. Office/HTML/... always use flash."""
+    return (input_path.suffix.lower() in MINERU_TIERED_EXTENSIONS
+            and not args.remote and args.tier != "flash")
+
+
+def _parse_mineru_v4(input_path: Path, output_dir: Path, args) -> Path:
+    """`mineru parse` via the local document-library service."""
     for flag, value in (("--method", args.method), ("--lang", args.lang),
                         ("--mineru-backend", args.mineru_backend)):
         if value:
@@ -382,7 +432,7 @@ def run_mineru_v4(input_path: Path, output_dir: Path, args) -> Path:
     # The local quality engine (basic/standard/advanced) starts after the doclib server
     # and can take minutes to load its models. Parsing before it is healthy makes MinerU
     # answer quality_tier_unavailable, so wait for it once instead of degrading to flash.
-    wants_quality = tiered and not args.remote and args.tier != "flash"
+    wants_quality = _wants_quality(input_path, args)
     waited = False
 
     def wait_engine() -> str:
@@ -390,7 +440,8 @@ def run_mineru_v4(input_path: Path, output_dir: Path, args) -> Path:
         waited = True
         if args.engine_wait <= 0:
             return "skipped"
-        log(f"[mineru] waiting up to {args.engine_wait}s for the local parse engine")
+        log(f"[mineru] waiting up to {args.engine_wait}s for the local parse engine "
+            f"(at most {SELF_HOSTED_WAIT:g}s for a self-hosted one)")
         state, tiers, reason = wait_for_engine(args.engine_wait)
         if state == "ready":
             log(f"[mineru] engine ready: supported tiers={','.join(tiers)}")
@@ -417,7 +468,8 @@ def run_mineru_v4(input_path: Path, output_dir: Path, args) -> Path:
         if wait_engine() == "ready":
             rc, payload = attempt(args.tier)
             err = payload.get("error") or {}
-    if rc != 0 and err.get("code") in _MINERU_NO_QUALITY_ENGINE and args.tier is None and tiered:
+    if (rc != 0 and err.get("code") in _MINERU_NO_QUALITY_ENGINE and args.tier is None and tiered
+            and not (wants_quality and self_hosted_mode(mineru_server_status()))):
         log(f"[mineru] {err.get('message')}")
         log("[mineru] fallback: retrying with --tier flash (text-only). For layout/OCR "
             "quality, enable a local engine: mineru config set parse_server.local.mode managed")
@@ -1005,6 +1057,9 @@ def _run_backends(order, input_path, output_dir, args, env_vars) -> None:
     for name in order:
         try:
             out = BACKENDS[name](input_path, output_dir, args, env_vars)
+        except BackendRequired as e:
+            log(f"[{name}] failed: {e}")
+            sys.exit(1)
         except BackendUnavailable as e:
             log(f"[{name}] unavailable: {e}")
             errors.append(f"{name}: unavailable ({e})")

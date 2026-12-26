@@ -85,7 +85,25 @@ mineru config set parse_server.local.mode managed            # then turn on mana
 mineru server status --json                                  # parse only once the engine is healthy
 ```
 
-If you already run your own parse service, use `parse_server.local.mode self_hosted` with `parse_server.local.self_hosted_url`. Remote parsing (mineru.net) needs an explicit `--remote` and **uploads the file**; GuānLán's `convert`/`import`/Web parse never pass `--remote`.
+Remote parsing (mineru.net) needs an explicit `--remote` and **uploads the file**; GuānLán's `convert`/`import`/Web parse never pass `--remote`.
+
+### Using your own MinerU service
+
+GuānLán and MinerU can run on different machines. The GuānLán machine still needs the `mineru` command (4.x), but no models:
+
+```bash
+mineru server start                                                       # config set talks to it; skip if already running
+mineru config set parse_server.local.self_hosted_url http://<host>:<port>  # without /v1
+mineru config set parse_server.local.self_hosted_api_key <key>             # skip if the service has no key
+mineru config set parse_server.local.mode self_hosted                      # set last: it triggers a probe at once
+mineru server status --json                                                # parse_server.local.healthy should be true
+```
+
+- This is MinerU's machine-wide configuration. It cannot go in a knowledge base's `.env` or differ per knowledge base.
+- **If the service is unavailable, the conversion fails instead of falling back**: when a PDF or image cannot be parsed by your service (unreachable, wrong key, overloaded), the conversion stops with the reason and does not use `flash`, marker or pypdf. An unreachable service is retried for about 30 s at most; a wrong key fails at once. In a directory import, one such failure keeps the whole batch out of `raw/`.
+- When the mode is already `self_hosted`, changing only the URL or key does not trigger a probe; wait up to about 30 s before you try again.
+- To do without the service for a while, pass another backend such as `--backend marker` to `guanlan convert` / `guanlan import`, or change `parse_server.local.mode`.
+- Office, HTML, CSV and similar formats are always parsed locally and never go through this service.
 
 ### Startup wait and fallback
 
@@ -95,7 +113,7 @@ If you already run your own parse service, use `parse_server.local.mode self_hos
 - Engine healthy: logs `[mineru] engine ready: supported tiers=…` and parses at the requested tier.
 - Local engine off (`mode=disabled`): no wait; the log says only flash can run.
 - Timeout (180 s by default, skill script flag `--engine-wait`, `0` = don't wait) or a managed engine out of restart attempts: logs `[mineru] engine not ready (reason)`.
-- With no tier given, an unavailable engine falls back to `flash` and logs `[mineru] fallback: retrying with --tier flash`; an explicit `basic`/`standard`/`advanced` never falls back and fails instead.
+- With no tier given, an unavailable engine (other than your own service, see above) falls back to `flash` and logs `[mineru] fallback: retrying with --tier flash`; an explicit `basic`/`standard`/`advanced` never falls back and fails instead.
 - If the server was already running but the engine is still loading, the script also waits once and retries.
 - After upgrading MinerU from 4.0.x to 4.2+, a background server started before the upgrade is refused by the new CLI (error code `doclib_upgrade_required`; since 4.2 the server requires token authentication). The script does not restart it for you: it logs `[mineru] the running mineru server predates this CLI; restart it: mineru server stop && mineru server start` and fails the MinerU tier, so `auto` falls through to marker/pypdf, an order of magnitude lower in quality. When you see that line, restart the server and convert again. If the new CLI cannot stop the old server, stop it with the pre-upgrade CLI or end the process that the old version reports. This happens once per machine.
 
