@@ -124,7 +124,9 @@ dependencies = [
     # 0.6.1 的 plan 模式改动不涉及观澜（不用 plan）。上界随 minor 走：0.7.0 会删一批弃用接口。
     # >=0.6.2：Web 上下文用量改用这版新增的公开接口 `Agentao.get_context_usage()`；同版把 openai 下限抬到
     # 1.97.2（旧 SDK 会丢掉 Responses 流里的 error 事件，断掉的回答被当成完整回答）。
-    "agentao[cli]>=0.6.2,<0.7",
+    # >=0.6.3：压缩后的摘要以 `system` 消息留在历史里，旧版经 OpenAI 兼容线路原样发出；只接受首条 `system` 的服务
+    # （如 Qwen3.5 聊天模板）从此每次请求都回 400，长文入库失败、Web 会话再也问不了（#293）。
+    "agentao[cli]>=0.6.3,<0.7",
     "pyyaml>=6",        # P2 check：解析页面 frontmatter（见 docs/P2-最小闭环.md 决策2）
     # P4.31 网址导入：`guanlan/fetch.py` 用 httpx 下载（固定解析地址、逐跳检查）。它本已随 agentao 传递安装，
     # 显式声明是因为 fetch.py 是核心模块（将来 CLI `import <url>` 复用），不靠传递依赖。
