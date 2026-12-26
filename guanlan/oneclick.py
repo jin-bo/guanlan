@@ -30,6 +30,7 @@ from urllib.parse import urljoin
 from .check import run_check
 from .convert import _DOC_REFS_MSG, _default_origin, convert_to_markdown
 from .errors import EXIT_OK, EXIT_USAGE, GuanlanError
+from .gate import collect_agent_errors
 from .formats import BATCH_IMPORT_EXTS
 from .sourcerec import THIRD_PARTY_FALLBACKS, read_source_record, redact_url
 from .imageio import (
@@ -1637,7 +1638,8 @@ def _ingest_items(
         before = wiki_now if wiki_now is not None else _wiki_state(root)
         t0 = time.monotonic()
         try:
-            rc = ingest(it["raw"], root, flash=True) if is_flash_task(task) else ingest(it["raw"], root)
+            with collect_agent_errors() as agent_errors:
+                rc = ingest(it["raw"], root, flash=True) if is_flash_task(task) else ingest(it["raw"], root)
         except KeyboardInterrupt:
             it["state"] = "pending"
             _pause(root, task, log, f"已立即中止；{it['raw']} 的 wiki 写入可能未经门禁收尾，请先运行 `guanlan check`")
@@ -1650,7 +1652,8 @@ def _ingest_items(
         it.update(finished=_now(), seconds=round(took, 1), exit_code=rc)
         if rc != EXIT_OK:
             it["state"] = "failed"
-            _pause(root, task, log, f"[{k}/{n}] {it['raw']} 入库失败（退出码 {rc}），已暂停；处理后继续会从这一篇重试")
+            why = f"：Agentao {agent_errors[-1].rstrip('。.')}。" if agent_errors else "，"
+            _pause(root, task, log, f"[{k}/{n}] {it['raw']} 入库失败（退出码 {rc}）{why}已暂停；处理后继续会从这一篇重试")
             return rc, task
         it["state"] = "done"
         save_task(root, task)  # 先记完成再做统计：统计期间被中断不至于把已入库的这篇打回重跑

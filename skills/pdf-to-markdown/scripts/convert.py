@@ -530,7 +530,8 @@ def _parse_mineru_v4(input_path: Path, output_dir: Path, args, engine: SelfHoste
         if status in ("pending", "parsing"):
             raise BackendFailed(
                 f"mineru still {status} after {args.wait}s; re-run the same command to "
-                "collect the cached result, or raise --wait")
+                "collect the cached result, or raise --wait "
+                "(GUANLAN_MINERU_TIMEOUT when guanlan runs this script)")
         if err.get("code") in _MINERU_STALE_SERVER:
             # Restarting a server that may be parsing for someone else is the user's call.
             log("[mineru] the running mineru server predates this CLI; restart it: "

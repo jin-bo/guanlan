@@ -145,6 +145,22 @@ def _skill_convert_script() -> Path:
     return script
 
 
+# MinerU 单次解析的最长等待（秒）。不叫 `MINERU_*`：那是 MinerU 自己的环境变量前缀，会被它当成配置读。
+MINERU_TIMEOUT_ENV = "GUANLAN_MINERU_TIMEOUT"
+
+
+def _mineru_timeout(root: Path) -> int | None:
+    """`GUANLAN_MINERU_TIMEOUT`（进程环境 → `<库>/.env` → `~/.env`）；没设 → None，用 skill 的默认值。"""
+    from .fetch import agentao_setting  # 惰性：fetch 带着 httpx 等，纯 `.md` 流程用不上
+
+    raw = agentao_setting(MINERU_TIMEOUT_ENV, root).strip()
+    if not raw:
+        return None
+    if not (raw.isascii() and raw.isdigit() and int(raw) > 0):
+        raise ConvertError(f"{MINERU_TIMEOUT_ENV} 须是正整数（秒），现在是「{raw}」。")
+    return int(raw)
+
+
 def _run_converter(
     cmd: list[str], *, cwd: str, progress: Callable[[str], None] | None
 ) -> tuple[int, str, str]:
@@ -264,6 +280,9 @@ def convert_to_markdown(
         staged = tmp_root / src.name  # 绝对路径；产物落 tmp（决策P5.2-10）。
         shutil.copyfile(src, staged)
         cmd = [sys.executable, str(script), str(staged), "--backend", backend]
+        timeout = _mineru_timeout(Path(run_cwd))
+        if timeout is not None:
+            cmd += ["--wait", str(timeout)]
         if src.suffix.lower() in (".html", ".htm"):
             if html_charset:
                 # `--opt=值` 一个参数：字符集来自服务器响应头，以 `-` 开头的值分开传会被 argparse 当成选项
