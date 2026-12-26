@@ -1340,3 +1340,82 @@ def test_agentao_run_sends_no_long_term_memory(user_memory: str, real_kb: Path, 
         server.server_close()
     assert bodies, "agentao run 没有发出模型请求"
     assert all(user_memory not in b and "Long-term Memory" not in b for b in bodies)
+
+
+# ── 压缩后的请求（agentao ≥0.6.3，#293）──────────────────────────────────────────
+
+
+def test_session_survives_compaction_on_a_leading_system_only_server(real_kb: Path, monkeypatch) -> None:
+    """压缩后只有首条消息是 `system`：只接受首条 `system` 的服务不再回 400，会话能接着问。"""
+    import asyncio
+    import http.server
+    import json
+    import threading
+
+    from guanlan.web.conversation import Conversation
+
+    requests: list[list[dict]] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+            requests.append(body["messages"])
+            if any(m["role"] == "system" for m in body["messages"][1:]):
+                self._send(400, "application/json", json.dumps(
+                    {"error": {"message": "System message must be at the beginning.", "code": 400}}
+                ))
+            elif body.get("stream"):
+                chunk = {"id": "x", "object": "chat.completion.chunk", "created": 1, "model": "m"}
+                parts = [({"role": "assistant", "content": "答复"}, None), ({}, "stop")]
+                self._send(200, "text/event-stream", "".join(
+                    "data: " + json.dumps({**chunk, "choices": [{"index": 0, "delta": d, "finish_reason": f}]}) + "\n\n"
+                    for d, f in parts
+                ) + "data: [DONE]\n\n")
+            else:
+                message = {"role": "assistant", "content": "摘要"}
+                self._send(200, "application/json", json.dumps({
+                    "id": "x", "object": "chat.completion", "created": 1, "model": "m",
+                    "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
+                }))
+
+        def _send(self, status: int, ctype: str, text: str) -> None:
+            data = text.encode("utf-8")
+            self.send_response(status)
+            self.send_header("content-type", ctype)
+            self.send_header("content-length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *_args) -> None:
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setenv("OPENAI_BASE_URL", f"http://127.0.0.1:{server.server_port}/v1")
+    conv = Conversation("compact-cid", real_kb, None, persist=False, search_cache=CorpusCache())
+    try:
+        conv.agent.context_manager.max_tokens = 60_000
+        for i in range(40):
+            conv.agent.messages += [
+                {"role": "user", "content": f"第 {i} 段 " + "知识库资料正文。" * 300},
+                {"role": "assistant", "content": f"已读第 {i} 段"},
+            ]
+
+        async def ask_twice() -> list[tuple[str, dict]]:
+            out = []
+            for q in ("问一", "问二"):
+                meta: dict = {}
+                out.append((await conv.turn(q, lambda _k, _d: None, meta), meta))
+            return out
+
+        turns = asyncio.run(ask_twice())
+    finally:
+        conv.close()
+        server.shutdown()
+        server.server_close()
+
+    # 先确认真的压缩过，否则下面的断言是空的。
+    assert "[Conversation Summary]" in json.dumps(requests[-1], ensure_ascii=False)
+    for answer, meta in turns:
+        assert answer == "答复"
+        assert "incomplete" not in meta
