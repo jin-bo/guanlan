@@ -105,6 +105,16 @@ mineru server status --json                                                # par
 - To do without the service for a while, pass another backend such as `--backend marker` to `guanlan convert` / `guanlan import`, or change `parse_server.local.mode`.
 - Office, HTML, CSV and similar formats are always parsed locally and never go through this service.
 
+### Parse timeout
+
+One MinerU parse waits 1800 s at most by default. For large files or a slow service, raise it in `<kb>/.env`, `~/.env` or the environment (the environment wins):
+
+```bash
+GUANLAN_MINERU_TIMEOUT=7200   # seconds, a positive integer
+```
+
+It applies to `convert`, `import` and Web parsing, and only to MinerU 4.x. After a timeout MinerU keeps parsing in the background; import the same file again later to use the cached result. This is separate from the engine startup wait (180 s) below.
+
 ### Startup wait and fallback
 
 `mineru parse` needs a background server. When it is not running, the skill script runs `mineru server start`. After the server is up, the managed engine still has to load its models, and a parse submitted meanwhile gets `quality_tier_unavailable`. So the script waits for the engine before parsing:

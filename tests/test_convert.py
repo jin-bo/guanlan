@@ -974,3 +974,41 @@ def test_provenance_injection_keeps_crlf(apply):
     """
     assert "\n" not in apply("# 标题\r\n\r\n正文。\r\n").replace("\r\n", "")  # 无块 → 新建
     assert "\n" not in apply("---\r\ntitle: t\r\n---\r\n正文。\r\n").replace("\r\n", "")  # 有块 → 插键
+
+
+# ── GUANLAN_MINERU_TIMEOUT（#321）────────────────────────────────────────────
+
+
+@pytest.fixture
+def no_user_env(monkeypatch, tmp_path):
+    """隔开开发机上的环境变量与 `~/.env`。"""
+    import agentao._env
+
+    monkeypatch.delenv("GUANLAN_MINERU_TIMEOUT", raising=False)
+    monkeypatch.setattr(agentao._env, "user_env_path", lambda: tmp_path / "none.env")
+
+
+def _wait_args(monkeypatch, tmp_path, kb):
+    fake = _fake_run("x\n")
+    monkeypatch.setattr(subprocess, "run", fake)
+    convert_to_markdown(_src(tmp_path), stem="报告", cwd=kb)
+    cmd = fake.captured["cmd"]
+    return cmd[cmd.index("--wait") + 1] if "--wait" in cmd else None
+
+
+def test_mineru_timeout_unset_keeps_skill_default(tmp_path, monkeypatch, kb, no_user_env):
+    assert _wait_args(monkeypatch, tmp_path, kb) is None
+
+
+def test_mineru_timeout_from_kb_env_and_process_env_wins(tmp_path, monkeypatch, kb, no_user_env):
+    (kb / ".env").write_text("GUANLAN_MINERU_TIMEOUT=7200\n", encoding="utf-8")
+    assert _wait_args(monkeypatch, tmp_path, kb) == "7200"
+    monkeypatch.setenv("GUANLAN_MINERU_TIMEOUT", "60")
+    assert _wait_args(monkeypatch, tmp_path, kb) == "60"
+
+
+@pytest.mark.parametrize("bad", ["abc", "0", "-5", "1.5", "30s", "²"])
+def test_mineru_timeout_rejects_bad_value(tmp_path, monkeypatch, kb, no_user_env, bad):
+    monkeypatch.setenv("GUANLAN_MINERU_TIMEOUT", bad)
+    with pytest.raises(ConvertError, match="GUANLAN_MINERU_TIMEOUT"):
+        _wait_args(monkeypatch, tmp_path, kb)

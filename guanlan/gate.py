@@ -12,12 +12,15 @@
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import hashlib
 import os
 import re
 import stat
 import sys
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO
@@ -32,7 +35,7 @@ from .errors import (
 from .fmrepair import repair_unparsable_pages
 from .pages import iter_pages, load_page
 from .rawio import atomic_write_bytes  # 门禁回滚原字节：原子换名，回滚本身也不留半写
-from .runtime import AgentRunner, AgentRunResult, run_agent_task
+from .runtime import _LLM_API_ERROR_MARKER, AgentRunner, AgentRunResult, run_agent_task
 
 # 写入口门禁失败后的有界自愈轮数（决策7，见 docs/P2-最小闭环.md §10）。
 # 仅对**新引入的阻断性**违规（frontmatter/sources）自愈——把违规回喂**新一轮** agent 就地修
@@ -657,12 +660,49 @@ def format_run_stats(result: GuardedWriteResult) -> str | None:
         f" · 工具调用 {tool_calls}"
     )
 
+_BRIEF_MAX_CHARS = 300
+_agent_errors: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar("guanlan_agent_errors", default=None)
+
+
+def agent_error_brief(run_result: AgentRunResult, error_type: str | None = None) -> str:
+    """Agentao 失败的一行说明（`类型：原因`），给任务清单这类只放得下一行的地方；全文仍由 `report_agent_error` 打印。
+
+    LLM 报错标记前可能有半截回答，从标记处取；traceback 的结论在最后一行。"""
+    et = error_type or run_result.error_type or "runtime_error"
+    text = (run_result.final_text or "").strip()
+    at = text.rfind(_LLM_API_ERROR_MARKER)
+    if at >= 0:
+        text = text[at:]
+    elif "Traceback (most recent call last)" in text:
+        text = text.splitlines()[-1]
+    text = " ".join(text.split())
+    if len(text) > _BRIEF_MAX_CHARS:
+        text = text[:_BRIEF_MAX_CHARS] + "…"
+    return f"{et}：{text}" if text else et
+
+
+@contextlib.contextmanager
+def collect_agent_errors() -> Iterator[list[str]]:
+    """收集块内（同一线程）经 `report_agent_error` 报出的失败说明。
+
+    写入口只返回退出码；一键入库要在任务里写明原因（#321），从这个唯一的报错出口取，不改各入口的返回值。"""
+    errors: list[str] = []
+    token = _agent_errors.set(errors)
+    try:
+        yield errors
+    finally:
+        _agent_errors.reset(token)
+
+
 def report_agent_error(
     run_result: AgentRunResult, error_type: str | None = None, *, err: IO[str] | None = None
 ) -> None:
     """统一渲染"Agentao 运行失败"到 stderr（写入口与只读 query 共用，避免措辞漂移）。"""
     err = err or sys.stderr
     et = error_type or run_result.error_type or "runtime_error"
+    errors = _agent_errors.get()
+    if errors is not None:
+        errors.append(agent_error_brief(run_result, et))
     print(f"✗ Agentao 运行失败（{et}）。", file=err)
     if run_result.final_text:
         print(run_result.final_text, file=err)

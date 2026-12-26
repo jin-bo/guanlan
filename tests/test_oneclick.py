@@ -1157,3 +1157,66 @@ def test_cli_import_flash_flag_reaches_confirm(kb: Path, book: Path):
     code = oneclick.import_entrypoint(kb, src=str(book), yes=True, flash=True, ingest=ingest, interactive=False, toc_review=False)
     assert code == EXIT_OK
     assert ingest.flash and all(ingest.flash)
+
+
+# ── 暂停原因写明 Agentao 的具体错误（#321）────────────────────────────────────
+
+
+@pytest.mark.parametrize("flash", [False, True])
+def test_pause_reason_carries_agentao_error(kb: Path, book: Path, flash: bool):
+    from guanlan.flash import run_flash_ingest
+    from guanlan.ingest import run_ingest
+    from guanlan.runtime import AgentRunResult
+
+    def failing(prompt, **kw):
+        return AgentRunResult(False, "写到一半\n[LLM API error: 400 context too long]", error_type="llm_error")
+
+    def ingest(raw_rel: str, root: Path, *, flash: bool = False) -> int:
+        return (run_flash_ingest if flash else run_ingest)(raw_rel, root=root, runner=failing)
+
+    code, task = _confirm(kb, _prepare(kb, book), ingest, flash=flash)
+    assert code == 5 and task["state"] == "paused"
+    assert "（退出码 5）：Agentao llm_error：[LLM API error: 400 context too long]。已暂停" in task["reason"]
+
+
+def test_pause_reason_has_no_doubled_full_stop(kb: Path, book: Path):
+    from guanlan.gate import report_agent_error
+    from guanlan.runtime import AgentRunResult
+
+    def ingest(raw_rel: str, root: Path) -> int:
+        report_agent_error(AgentRunResult(False, "确认 agentao 已安装。"))
+        return 5
+
+    _, task = _confirm(kb, _prepare(kb, book), ingest)
+    assert "确认 agentao 已安装。已暂停" in task["reason"]
+
+
+def test_pause_reason_without_agentao_error_is_unchanged(kb: Path, book: Path):
+    _, task = _confirm(kb, _prepare(kb, book), lambda raw_rel, root: 3)
+    assert "入库失败（退出码 3），已暂停" in task["reason"]
+
+
+@pytest.mark.parametrize(
+    ("text", "brief"),
+    [
+        ("", "runtime_error"),
+        ("第一行\n  第二行", "runtime_error：第一行 第二行"),
+        ("Traceback (most recent call last):\n  File x\nValueError: 坏", "runtime_error：ValueError: 坏"),
+        ("长" * 500, "runtime_error：" + "长" * 300 + "…"),
+    ],
+)
+def test_agent_error_brief(text, brief):
+    from guanlan.gate import agent_error_brief
+    from guanlan.runtime import AgentRunResult
+
+    assert agent_error_brief(AgentRunResult(False, text)) == brief
+
+
+def test_collect_agent_errors_is_scoped(capsys):
+    from guanlan.gate import collect_agent_errors, report_agent_error
+    from guanlan.runtime import AgentRunResult
+
+    with collect_agent_errors() as errors:
+        report_agent_error(AgentRunResult(False, "a"))
+    report_agent_error(AgentRunResult(False, "b"))
+    assert errors == ["runtime_error：a"]
