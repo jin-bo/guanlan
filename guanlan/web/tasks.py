@@ -147,6 +147,7 @@ def _brief_import(task: dict) -> dict:
         "exit_code": None,
         "progress": "",
         "done": sum(1 for it in items if it.get("state") == "done"),
+        "skipped": [it.get("raw") for it in items if it.get("state") == "skipped"],  # #295：完成后任务卡已收起，在列表行里列出
         "total": len(items),
     }
 

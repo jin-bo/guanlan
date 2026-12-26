@@ -330,6 +330,7 @@ function renderTaskRow(row) {
   meta.className = "task-meta";
   const bits = [];
   if (row.kind === "import" && row.total) bits.push(t("task.importProgress", row.done || 0, row.total));
+  if ((row.skipped || []).length) bits.push(t("task.importSkipped", row.skipped.join(", ")));
   if ((row.state === "waiting_lock" || row.state === "rolling_back") && row.holder) bits.push(t("task.waitingHolder", row.holder)); // 谁占着库
   if (row.progress) bits.push(row.progress); // 心跳行（服务端中文，同既有 pollJob 口径）
   const when = row.finished || row.started || row.created;

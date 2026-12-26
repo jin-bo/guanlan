@@ -140,6 +140,7 @@ guanlan -C my-wiki import 书.pdf             # 打印摘要 → 交互确认 �
 guanlan -C my-wiki import ./资料/            # 整个目录排成一个任务:逐份准备 → 统一确认一次 → 逐篇 ingest
 guanlan -C my-wiki import --status           # 查看未完成任务的进度(零 LLM)
 guanlan -C my-wiki import --resume           # 从断点继续
+guanlan -C my-wiki import --resume --skip-failed  # 跳过入库失败的那份，接着入后面的
 guanlan -C my-wiki import --cancel           # 放弃等待确认或已暂停的任务
 ```
 
@@ -168,7 +169,7 @@ guanlan -C my-wiki import --cancel           # 放弃等待确认或已暂停的
 
 要点:
 
-- **暂停与继续**:准备阶段(解析 · 整理 · 拆分)按 Ctrl+C 立即停止,任务记为已放弃,重新导入即可(MinerU 有解析缓存,同一文件再解析很快)。入库阶段第一次 Ctrl+C = 当前这份入完后暂停;第二次 = 立即中止(当前这份可能只写了一半,之后先跑 `guanlan check`)。任意一份 ingest 失败也会暂停(Agentao 出错时,任务说明里写明错误类型和原因),修好后 `--resume` 从这一份重试。进度与日志在 `workspace/tasks/`,重启后照样能续。
+- **暂停与继续**:准备阶段(解析 · 整理 · 拆分)按 Ctrl+C 立即停止,任务记为已放弃,重新导入即可(MinerU 有解析缓存,同一文件再解析很快)。入库阶段第一次 Ctrl+C = 当前这份入完后暂停;第二次 = 立即中止(当前这份可能只写了一半,之后先跑 `guanlan check`)。任意一份 ingest 失败也会暂停(Agentao 出错时,任务说明里写明错误类型和原因),修好后 `--resume` 从这一份重试;这份一直失败时用 `--resume --skip-failed` 跳过它、接着入后面的,结束时列出跳过的篇目和补入命令(失败时写下的 wiki 内容不会撤回,先跑 `guanlan check`)。进度与日志在 `workspace/tasks/`,重启后照样能续。
 - **一个库同时只有一个导入任务**,新任务须先完成或放弃旧任务。CLI 与 Web「导入」共用任务清单,可以互相续跑。
 - **库级写锁**:准备阶段与落盘/入库阶段持有库根 `.guanlan.lock`(操作系统文件锁,进程退出自动释放);这期间其它写操作(`ingest`、`heal`、Web 写作业等)立即失败并显示谁在写。等待确认和暂停期间不持锁。
 - **覆盖规则**:`raw/<名称>.md` 与 `raw/<名称>/` 一起检查。只有旧一键入库任务写下、且文件集合与本次完全相同时,才可加 `--overwrite` 覆盖;集合不同或有不属于任何导入任务的文件,一律报冲突、只能放弃,需先自行清理 `raw/`。

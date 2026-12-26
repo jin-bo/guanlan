@@ -728,6 +728,7 @@ function ocItemLabel(state) {
     running: t("oc.itemRunning"),
     done: t("oc.itemDone"),
     failed: t("oc.itemFailed"),
+    skipped: t("oc.itemSkipped"),
   })[state || "pending"] || state;
 }
 
@@ -994,6 +995,20 @@ function renderOneclickPanel(panel, data) {
         loadOneclickPanel();
       } catch (e) { fail(e); }
     }, { disabled: blocked }));
+    if (task.items.some((it) => it.state === "failed")) { // #295：这篇一直失败时，跳过它接着入后面的
+      actions.appendChild(ocButton(t("oc.skipFailed"), async () => {
+        try {
+          // 暂停卡不轮询：先取现状，确认框点名真正会被跳过的篇目（CLI 或别的标签页可能已推进到另一篇）
+          const cur = (await getJSON("/api/oneclick")).active;
+          const failed = cur && cur.task_id === task.task_id && cur.state === "paused" && !cur.job_id
+            ? cur.items.filter((it) => it.state === "failed").map((it) => it.raw) : [];
+          if (!failed.length) { loadOneclickPanel(); return; }
+          if (!window.confirm(t("oc.skipFailedConfirm", failed.join("\n")))) return;
+          await ocPost(`/api/oneclick/${encodeURIComponent(task.task_id)}/resume`, { skip_failed: true });
+          loadOneclickPanel();
+        } catch (e) { fail(e); }
+      }, { primary: false, disabled: blocked }));
+    }
     actions.appendChild(ocCancelButton(task, fail, blocked));
   }
   if (task.reason) {

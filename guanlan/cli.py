@@ -188,6 +188,7 @@ def _cmd_import(args: argparse.Namespace) -> int:
         yes=args.yes,
         overwrite=args.overwrite,
         do_resume=args.resume,
+        skip_failed=args.skip_failed,
         status=args.status,
         do_cancel=args.cancel,
         json_output=args.json,
@@ -715,6 +716,7 @@ def _add_import_parser(sub, dir_parent) -> None:
     p.add_argument("--yes", action="store_true", help="跳过交互确认（非交互终端必须给）")
     p.add_argument("--overwrite", action="store_true", help="允许覆盖旧一键入库任务写入的同一组 raw/ 文件")
     p.add_argument("--resume", action="store_true", help="继续本库未完成的入库任务（Web 发起的也可以）")
+    p.add_argument("--skip-failed", action="store_true", help="与 --resume 同用：跳过入库失败的那篇，接着入后面的")
     p.add_argument("--status", action="store_true", help="打印未完成任务的清单与进度（零 LLM）")
     p.add_argument("--cancel", action="store_true", help="放弃本库等待确认或已暂停的入库任务（parsed/ 产物保留）")
     p.add_argument("--json", action="store_true", help="结构化输出确认摘要/回执")

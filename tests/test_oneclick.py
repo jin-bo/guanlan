@@ -1220,3 +1220,55 @@ def test_collect_agent_errors_is_scoped(capsys):
         report_agent_error(AgentRunResult(False, "a"))
     report_agent_error(AgentRunResult(False, "b"))
     assert errors == ["runtime_error：a"]
+
+
+# ── #295 跳过失败篇 ──────────────────────────────────────────────────────────
+
+
+def test_skip_failed_continues_and_lists_skipped(kb: Path, book: Path):
+    task = _prepare(kb, book)
+    raws = [it["raw"] for it in task["items"]]
+    ingest = FakeIngest(fail={raws[1]})
+    _confirm(kb, task, ingest)
+    (kb / raws[1]).unlink()  # 跳过的那篇即使 raw 文件没了也不拦后面的
+    code, task = _resume(kb, task, ingest, skip_failed=True)
+    assert code == EXIT_OK and task["state"] == "done"
+    assert [it["state"] for it in task["items"]] == ["done", "skipped", "done"]
+    assert ingest.calls == raws
+    pi = oneclick.progress_info(kb, task)
+    assert (pi["done"], pi["skipped"], pi["remaining"], pi["eta_seconds"]) == (2, 1, 0, 0)
+    text = "\n".join(oneclick.summary_lines(task))
+    assert "已跳过 1 篇" in text and raws[1] in text and "guanlan check" in text
+    assert active_task(kb) is None
+
+
+def test_skip_is_one_failure_at_a_time_and_persists(kb: Path, book: Path):
+    """下一篇再失败照样暂停；之后普通续跑不回头重试已跳过的。"""
+    task = _prepare(kb, book)
+    raws = [it["raw"] for it in task["items"]]
+    ingest = FakeIngest(fail=set(raws[:2]))
+    _confirm(kb, task, ingest)
+    code, task = _resume(kb, task, ingest, skip_failed=True)
+    assert code == 5 and [it["state"] for it in task["items"]] == ["skipped", "failed", "pending"]
+    ingest.fail.clear()
+    code, task = _resume(kb, task, ingest)
+    assert code == EXIT_OK and [it["state"] for it in task["items"]] == ["skipped", "done", "done"]
+    assert ingest.calls == [raws[0], raws[1], raws[1], raws[2]]
+
+
+def test_skip_failed_refused_when_nothing_failed(kb: Path, book: Path):
+    task = _prepare(kb, book)
+    _confirm(kb, task, FakeIngest(), should_pause=lambda: True)
+    with pytest.raises(OneClickError, match="没有入库失败"):
+        _resume(kb, task, FakeIngest(), skip_failed=True)
+    assert load_task(kb, task["task_id"])["state"] == "paused"
+
+
+def test_cli_skip_failed(kb: Path, book: Path, capsys):
+    run = lambda **kw: oneclick.import_entrypoint(kb, interactive=False, **{"src": None, **kw})  # noqa: E731
+    assert run(src=str(book), yes=True, skip_failed=True) == EXIT_USAGE  # 只能与 --resume 同用
+    fail = FakeIngest(fail={"raw/示例书/示例书-01-第1章-题1.md"})
+    assert run(src=str(book), yes=True, ingest=fail) == 5
+    assert "--skip-failed" in capsys.readouterr().out
+    assert run(do_resume=True, skip_failed=True, ingest=fail) == EXIT_OK
+    assert "已跳过 1 篇" in capsys.readouterr().out
