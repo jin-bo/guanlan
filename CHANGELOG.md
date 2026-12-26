@@ -3,11 +3,11 @@
 本项目所有显著变更记录于此。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。版本号单一来源为 `guanlan/__init__.py`。
 
-## [未发布]
+## [0.1.49] - 2026-12-26
 
 ### 变更
 
-- **agentao 升到 0.6.2**（依赖约束 `agentao[cli]>=0.6.2,<0.7`；`guanlan/web/chat_support.py`、`guanlan/web/conversation.py`）：Web 的上下文用量改用它新增的公开接口 `get_context_usage()`，不再拼私有方法；取数失败时 `context` 为 null，不影响 `/info` 其余字段。会话的正文流、确认、提问回调改经公开的 `SdkTransport(...)` 传入，不再替换私有属性，行为不变。随这版 `openai` SDK 下限抬到 1.97.2（且排除 1.99.0）；同一环境里钉了更旧 `openai` 的请先升级。
+- **agentao 升到 0.6.3**（依赖约束 `agentao[cli]>=0.6.3,<0.7`；`guanlan/web/chat_support.py`、`guanlan/web/conversation.py`）：Web 的上下文用量改用 0.6.2 新增的公开接口 `get_context_usage()`，不再拼私有方法；取数失败时 `context` 为 null，不影响 `/info` 其余字段。会话的正文流、确认、提问回调改经公开的 `SdkTransport(...)` 传入，不再替换私有属性，行为不变。随 agentao 0.6.2，`openai` SDK 下限抬到 1.97.2（且排除 1.99.0）；同一环境里钉了更旧 `openai` 的请先升级。
 
 ### 修复
 
