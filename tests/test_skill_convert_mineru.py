@@ -207,7 +207,7 @@ def test_disabled_engine_falls_back_to_flash_with_reason(run):
 
 
 def test_engine_timeout_falls_back_to_flash(run, conv, monkeypatch):
-    monkeypatch.setattr(conv, "wait_for_engine", lambda timeout: ("starting", [], "local parse engine is starting"))
+    monkeypatch.setattr(conv, "wait_for_engine", lambda timeout, **k: ("starting", [], "local parse engine is starting"))
     fake = FakeMineru([_err("quality_tier_unavailable"), _ok("flash")])
     _, log, _ = run(fake)
     assert fake.parse_tiers() == [None, "flash"]  # 引擎没起来就不重试原档位
@@ -398,6 +398,52 @@ def test_self_hosted_no_wait_still_never_falls_back(run, conv):
     with pytest.raises(conv.BackendRequired):
         run(fake, engine_wait=0)
     assert fake.parse_tiers() == [None]
+
+
+@pytest.mark.parametrize("busy", [{"status": "starting"}, {"error": {"code": "timeout", "message": "x"}}])
+def test_self_hosted_mode_is_read_again_when_the_server_is_busy(run, conv, busy):
+    # 服务忙时 `mineru server status` 答不出模式：再问，不能当成「不是自部署」而降级
+    fake = FakeMineru([_err("quality_tier_unavailable")], statuses=[busy, SH_DOWN, busy, SH_DOWN])
+    with pytest.raises(conv.BackendRequired):
+        run(fake, engine_wait=0)
+    assert fake.parse_tiers() == [None]
+
+
+BUSY = {"status": "starting"}
+
+
+def test_confirmed_self_hosted_survives_unreadable_status_after_waiting(run, conv, monkeypatch):
+    # 等待期间确认过自部署，之后一直读不到模式：不能推翻，不降到 flash
+    monkeypatch.setattr(conv, "SELF_HOSTED_WAIT", 0)
+    fake = FakeMineru([_err("quality_tier_unavailable")], statuses=[SH_DOWN, BUSY])
+    with pytest.raises(conv.BackendRequired, match="service probe: parse_server_unavailable"):
+        run(fake)
+    assert fake.parse_tiers() == [None]
+
+
+def test_confirmed_self_hosted_survives_unreadable_status_in_error_handling(run, conv):
+    # 降级检查时确认过，抛错前读不到：仍是最终失败，不交给 marker / pypdf
+    fake = FakeMineru([_err("quality_tier_unavailable")], statuses=[SH_DOWN, BUSY])
+    with pytest.raises(conv.BackendRequired):
+        run(fake, engine_wait=0)
+    assert fake.status_calls() == 2
+
+
+def test_self_hosted_service_recovering_within_a_probe_cycle_is_used(conv, monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(conv, "mineru_server_status", lambda: SH_READY if now[0] >= 50 else SH_DOWN)
+    state, _, _ = conv.wait_for_engine(
+        180, sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0]
+    )
+    assert state == "ready"
+
+
+def test_unreadable_mode_is_logged_and_bounded(run, conv, capsys):
+    fake = FakeMineru([_err("boom")])
+    with pytest.raises(conv.BackendFailed):
+        run(fake)
+    assert fake.status_calls() == conv.MODE_READ_ATTEMPTS
+    assert "could not read parse_server.local.mode" in capsys.readouterr().err
 
 
 def test_self_hosted_bad_key_after_cold_start_fails_at_once(run, conv):

@@ -7,7 +7,7 @@
 
 ### 修复
 
-- **自部署 MinerU 不可用时直接报错，不再悄悄降级**（#321，`skills/pdf-to-markdown/scripts/convert.py`）：MinerU 设成 `parse_server.local.mode = self_hosted` 后，服务连不上会先等 180 秒再改用本地 `flash`，key 错误或服务过载则退到 marker / pypdf，任务照常成功，低质量文本进了不可变的 `raw/`。现在 PDF / 图片经自部署服务解析失败，不论错误码，转换都停止并写明原因；连不上最多重试约 30 秒，key 错误不等。目录批量导入中有一份这样失败，整批都不写 `raw/`。要绕开该服务，显式传 `--backend marker` 等。`managed` / `disabled` 模式、Office 等本地解析的格式不变。使用指南「多格式转换」补上自部署的配置步骤。
+- **自部署 MinerU 不可用时直接报错，不再悄悄降级**（#321，`skills/pdf-to-markdown/scripts/convert.py`）：MinerU 设成 `parse_server.local.mode = self_hosted` 后，服务连不上会先等 180 秒再改用本地 `flash`，key 错误或服务过载则退到 marker / pypdf，任务照常成功，低质量文本进了不可变的 `raw/`。现在 PDF / 图片经自部署服务解析失败，不论错误码，转换都停止并写明原因；连不上最多重试约 1 分钟，key 错误不等。目录批量导入中有一份这样失败，整批都不写 `raw/`。要绕开该服务，显式传 `--backend marker` 等。`managed` / `disabled` 模式、Office 等本地解析的格式不变。使用指南「多格式转换」补上自部署的配置步骤。
 
 ## [0.1.49] - 2026-12-26
 

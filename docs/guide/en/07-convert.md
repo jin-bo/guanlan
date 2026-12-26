@@ -100,8 +100,8 @@ mineru server status --json                                                # par
 ```
 
 - This is MinerU's machine-wide configuration. It cannot go in a knowledge base's `.env` or differ per knowledge base.
-- **If the service is unavailable, the conversion fails instead of falling back**: when a PDF or image cannot be parsed by your service (unreachable, wrong key, overloaded), the conversion stops with the reason and does not use `flash`, marker or pypdf. An unreachable service is retried for about 30 s at most; a wrong key fails at once. In a directory import, one such failure keeps the whole batch out of `raw/`.
-- When the mode is already `self_hosted`, changing only the URL or key does not trigger a probe; wait up to about 30 s before you try again.
+- **If the service is unavailable, the conversion fails instead of falling back**: when a PDF or image cannot be parsed by your service (unreachable, wrong key, overloaded), the conversion stops with the reason and does not use `flash`, marker or pypdf. An unreachable service is retried for about a minute at most; a wrong key fails at once. In a directory import, one such failure keeps the whole batch out of `raw/`.
+- When the mode is already `self_hosted`, changing only the URL or key does not trigger a probe; wait about a minute before you try again.
 - To do without the service for a while, pass another backend such as `--backend marker` to `guanlan convert` / `guanlan import`, or change `parse_server.local.mode`.
 - Office, HTML, CSV and similar formats are always parsed locally and never go through this service.
 

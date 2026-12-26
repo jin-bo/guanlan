@@ -157,7 +157,7 @@ The script reads `mineru --version` and picks the matching CLI:
   - **A self-hosted service never falls back.** With `parse_server.local.mode=self_hosted`
     (plus `parse_server.local.self_hosted_url` / `self_hosted_api_key`), a PDF/image that
     MinerU cannot parse is a final error, whatever the error code: the script exits non-zero
-    and does not try `flash`, marker or pypdf. It waits at most 30 s for an unreachable
+    and does not try `flash`, marker or pypdf. It waits about a minute for an unreachable
     service and does not wait on a rejected key. Pass another `--backend` to parse without it.
 - **MinerU ≤ 3.x** — legacy `mineru -p <input> -o <output_dir>` with `--method`,
   `--lang`, `--mineru-backend`. These flags are ignored (with a warning) on 4.x.
