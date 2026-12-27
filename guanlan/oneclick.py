@@ -51,7 +51,7 @@ from .normalize import normalize
 from .stdcheck import check_text, describe_counts, merge_counts, task_summary
 from .pages import load_page, split_frontmatter
 from .paths import require_kb_root
-from .provenance import parse_digest_value
+from .provenance import is_flash_meta, parse_digest_value
 from .rawio import (
     NAME_STEM_MAX_BYTES,
     atomic_write_text,
@@ -1002,6 +1002,61 @@ def scan_dir(folder: Path) -> tuple[list[Path], list[str]]:
     return files, skipped
 
 
+def _ingested_as(root: Path, sha: str, tasks: list[dict]) -> str | None:
+    """这份原件（按内容哈希）是否已由旧的一键入库任务**完整**入库且至今未变；是 → 跳过说明，否 → None。
+
+    不看任务状态：放弃的任务里已入完的那几份同样算数。每一篇都须 raw/ 文件（含图片）与记录一致、source 页的
+    `raw_digest` 指向它；撤回、改动过或有没入完的都不算，照常导入。不看篇目的 `state`：指纹只在入库成功后写，
+    跳过或放弃后按提示用 `guanlan ingest` 补入的，清单里仍是 `skipped` / `failed`，实际已入完。
+    """
+    for task in reversed(tasks):
+        items = task.get("items", [])
+        for i, d in enumerate(doc_entries(task)):
+            if d.get("upload_sha256") != sha:
+                continue
+            its = [it for it in items if it.get("doc") == i] if task.get("kind") == "batch" else items
+            if its and all(
+                it.get("sha256")
+                and sha256_file(root / it["raw"]) == it["sha256"]
+                and all(sha256_file(root / rel) == h for rel, h in (it.get("images") or {}).items())
+                and _digest_matches(root, it["raw"], it["sha256"])
+                for it in its
+            ):
+                where = f"raw/{d['sample']}/" if d.get("split") else its[0]["raw"]
+                if any(_is_flash_ingested(root, it["raw"]) for it in its):  # 只有摘要页：别让人以为已完整整合
+                    return f"已快速收录、待加深：{where}；加深请逐篇运行 `guanlan ingest`"
+                return f"已入库：{where}"
+    return None
+
+
+def _is_flash_ingested(root: Path, raw_rel: str) -> bool:
+    """本篇的 source 页是否仍标着快速收录（P5.6）。以页上标记为准：之后加深过的不算。"""
+    page = locate_source_page(root, raw_rel.removeprefix("raw/")).page
+    return page is not None and is_flash_meta(load_page(page)[0])
+
+
+def _drop_duplicates(root: Path, files: list[Path]) -> tuple[list[Path], list[str]]:
+    """批量查重（#295，解析之前、零 LLM）：已完整入库的原件、同批内容相同的后几份不再导入。返回 (留下的, 跳过说明)。"""
+    tasks = iter_tasks(root)
+    seen: dict[str, str] = {}
+    keep: list[Path] = []
+    dups: list[str] = []
+    for p in files:
+        sha = sha256_file(p)
+        if sha is None:  # 读不出：留给准备阶段报错，指明是哪一份
+            keep.append(p)
+        elif sha in seen:
+            dups.append(f"{p.name}（与 {seen[sha]} 内容相同）")
+        else:
+            seen[sha] = p.name
+            why = _ingested_as(root, sha, tasks)
+            if why:
+                dups.append(f"{p.name}（{why}）")
+            else:
+                keep.append(p)
+    return keep, dups
+
+
 # 逐份准备后归并进 `docs[i]` 的字段（准备期字段；逐份预检不存，统一由 `precheck` 现算）
 _DOC_KEYS = ("upload_sha256", "split", "source_url", "title", "pages", "chars", "normalized", "warnings", "stdcheck")
 _DOC_STAGES = ("parse", "normalize", "split")
@@ -1031,6 +1086,12 @@ def prepare_batch(
     _reject_own_dir(root, folder)
     _reject_if_active(root)
     files, skipped = scan_dir(folder)
+    files, dups = _drop_duplicates(root, files)
+    if not files:
+        raise OneClickError(
+            "目录里的文件都已入库，没有要导入的：" + "、".join(dups) + "。要重新导入某一份，请单独 `import <文件> --overwrite`。"
+        )
+    skipped += dups
     name = doc_sample(folder.resolve().name)
     task_id = _new_task_id(root, f"{name}-批量")
     task: dict = {
@@ -1060,6 +1121,8 @@ def prepare_batch(
         f"批量入库：{len(files)} 份原件" + (f"，跳过 {len(skipped)} 项" if skipped else "")
         + "；准备期间本库的其它写操作会被拒绝"
     )
+    for d in dups:
+        log(f"  重复，跳过 {d}")
 
     def body() -> None:
         for i, src in enumerate(files):
