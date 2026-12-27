@@ -481,6 +481,8 @@ def test_recheck_reports_the_doc_that_was_modified(kb: Path, batch_dir: Path):
 def test_overwrite_applies_to_whole_batch(kb: Path, batch_dir: Path):
     task = _prep(kb, batch_dir)
     assert _confirm(kb, task, FakeIngest())[0] == EXIT_OK
+    for p in batch_dir.glob("*.md"):  # 原件出了新版（内容没变的会被查重跳过，#295）
+        p.write_text(p.read_text(encoding="utf-8") + "\n新增一句。\n", encoding="utf-8")
     again = _prep(kb, batch_dir)
     assert again["precheck"]["status"] == "overwritable"
     with pytest.raises(OneClickError, match="确认覆盖"):
@@ -586,8 +588,8 @@ def test_convert_result_used_for_non_markdown(kb: Path, tmp_path: Path, monkeypa
     """非 Markdown 原件走转换器，每份用自己的样本名作 stem。"""
     d = tmp_path / "src" / "pdf"
     d.mkdir(parents=True)
-    (d / "一.pdf").write_bytes(b"%PDF")
-    (d / "二.pdf").write_bytes(b"%PDF")
+    (d / "一.pdf").write_bytes(b"%PDF 1")
+    (d / "二.pdf").write_bytes(b"%PDF 2")
     stems = []
 
     def convert(src, *, stem, **kw):
@@ -597,3 +599,112 @@ def test_convert_result_used_for_non_markdown(kb: Path, tmp_path: Path, monkeypa
     monkeypatch.setattr(oneclick, "convert_to_markdown", convert)
     task = _prep(kb, d)
     assert stems == ["一", "二"] and [it["raw"] for it in task["items"]] == ["raw/一.md", "raw/二.md"]
+
+
+# ── #295 解析前查重 ──────────────────────────────────────────────────────────
+
+
+def _parsed_names(kb: Path, monkeypatch) -> list[str]:
+    """记下真正进入准备（解析）的原件名。"""
+    names: list[str] = []
+    real = oneclick._prepare_steps
+    monkeypatch.setattr(oneclick, "_prepare_steps", lambda root, src, *a, **k: (names.append(src.name), real(root, src, *a, **k))[1])
+    return names
+
+
+def test_ingested_docs_are_skipped_before_parsing(kb: Path, batch_dir: Path, monkeypatch):
+    _confirm(kb, _prep(kb, batch_dir), FakeIngest())
+    (batch_dir / "下篇.md").rename(batch_dir / "改名.md")  # 改了名也认得出
+    (batch_dir / "新.md").write_text(_short("新"), encoding="utf-8")
+    parsed = _parsed_names(kb, monkeypatch)
+    task = _prep(kb, batch_dir)
+    assert parsed == ["新.md"] and [d["sample"] for d in task["docs"]] == ["新"]
+    assert task["skipped"] == ["上册.md（已入库：raw/上册/）", "改名.md（已入库：raw/下篇.md）"]
+    assert task["precheck"]["status"] == "ok"
+
+
+def test_all_ingested_is_refused_without_task(kb: Path, batch_dir: Path):
+    _confirm(kb, _prep(kb, batch_dir), FakeIngest())
+    with pytest.raises(OneClickError, match="都已入库"):
+        _prep(kb, batch_dir)
+    assert active_task(kb) is None
+
+
+def test_same_content_in_one_batch_keeps_first(kb: Path, batch_dir: Path):
+    (batch_dir / "下篇-副本.md").write_bytes((batch_dir / "下篇.md").read_bytes())
+    task = _prep(kb, batch_dir)
+    assert [d["sample"] for d in task["docs"]] == ["上册", "下篇-副本"]
+    assert task["skipped"] == ["下篇.md（与 下篇-副本.md 内容相同）"]
+
+
+def test_cancelled_batch_reimports_only_unfinished_docs(kb: Path, batch_dir: Path):
+    """放弃后重导：入完的那份不重跑；没入完的要 --overwrite，且它不会让入完的又跑一遍。"""
+    task = _prep(kb, batch_dir)
+    _confirm(kb, task, FakeIngest(fail={"raw/下篇.md"}))
+    with acquire(kb, "test"):
+        oneclick.cancel(kb, task["task_id"])
+    task = _prep(kb, batch_dir)
+    assert [d["sample"] for d in task["docs"]] == ["下篇"] and task["precheck"]["status"] == "overwritable"
+    ingest = FakeIngest()
+    assert _confirm(kb, task, ingest, overwrite=True)[0] == EXIT_OK
+    assert ingest.calls == ["raw/下篇.md"]
+
+
+@pytest.mark.parametrize("damage", ["raw", "page", "part"])
+def test_changed_or_incomplete_doc_is_not_a_duplicate(kb: Path, batch_dir: Path, damage: str):
+    fail = {"raw/上册/上册-02-第2章-题2.md"} if damage == "part" else set()
+    task = _prep(kb, batch_dir)
+    code, _ = _confirm(kb, task, FakeIngest(fail=fail))
+    if damage == "part":  # 有一篇被跳过：整份不算入完
+        assert code == 5
+        _resume(kb, task, FakeIngest(), skip_failed=True)
+    elif damage == "raw":
+        part = kb / "raw/上册/上册-02-第2章-题2.md"
+        part.write_text(part.read_text(encoding="utf-8") + "改", encoding="utf-8")
+    else:
+        (kb / "wiki/sources" / f"{raw_slug('上册-02-第2章-题2')}.md").unlink()
+    assert [d["sample"] for d in _prep(kb, batch_dir)["docs"]] == ["上册"]
+
+
+def test_skipped_part_ingested_later_counts_as_done(kb: Path, batch_dir: Path):
+    """跳过的篇目按提示用 `guanlan ingest` 补入后，清单里仍是 skipped，但整份已入完：不再重跑。"""
+    part = "raw/上册/上册-02-第2章-题2.md"
+    task = _prep(kb, batch_dir)
+    _confirm(kb, task, FakeIngest(fail={part}))
+    _resume(kb, task, FakeIngest(), skip_failed=True)
+    assert FakeIngest()(part, kb) == EXIT_OK  # 补入
+    with pytest.raises(OneClickError, match="都已入库"):
+        _prep(kb, batch_dir)
+
+
+def test_missing_image_is_not_a_duplicate(kb: Path, tmp_path: Path):
+    """raw/ 里的图片丢了：不算完整入库，重导才能补回来。"""
+    d = tmp_path / "src" / "图集"
+    (d / "img").mkdir(parents=True)  # 放子目录：图片自己也是可导入格式，放第一层会被当原件收进来
+    (d / "img" / "a.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 32)
+    (d / "图文.md").write_text(_short("图文") + "\n![图](img/a.png)\n", encoding="utf-8")
+    _, task = _confirm(kb, _prep(kb, d), FakeIngest())
+    (img,) = task["items"][0]["images"]
+    with pytest.raises(OneClickError, match="都已入库"):
+        _prep(kb, d)
+    (kb / img).unlink()
+    assert [x["sample"] for x in _prep(kb, d)["docs"]] == ["图文"]
+
+
+def test_flash_only_doc_is_skipped_with_deepen_hint(kb: Path, batch_dir: Path):
+    """只快速收录过的也跳过，但说明须标「待加深」。"""
+    _confirm(kb, _prep(kb, batch_dir), FakeIngest())
+    page = kb / "wiki/sources" / f"{raw_slug('下篇')}.md"
+    page.write_text(page.read_text(encoding="utf-8").replace("type: source\n", "type: source\ningest_depth: flash\n"), encoding="utf-8")
+    (batch_dir / "新.md").write_text(_short("新"), encoding="utf-8")
+    task = _prep(kb, batch_dir)
+    assert task["skipped"][0] == "上册.md（已入库：raw/上册/）"
+    assert task["skipped"][1].startswith("下篇.md（已快速收录、待加深：raw/下篇.md；")
+
+
+def test_single_file_import_is_not_deduplicated(kb: Path, batch_dir: Path):
+    """单份导入是强制重导的出口。"""
+    _confirm(kb, _prep(kb, batch_dir), FakeIngest())
+    with acquire(kb, "test"):
+        task = prepare(kb, batch_dir / "下篇.md", origin_kind="cli")
+    assert task["precheck"]["status"] == "overwritable"
