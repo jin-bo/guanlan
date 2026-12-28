@@ -75,6 +75,11 @@ def kb_mcp(tmp_path: Path) -> Path:
     return tmp_path
 
 
+def _as_mcp(kb: Path, cold: dict) -> dict:
+    """冷算信封 → MCP `search` 信封：只多出每条的 `kb_id` 与 `failed`（P4.38），其余逐字段相同。"""
+    return {**cold, "results": [{"kb_id": kb.name, **h} for h in cold["results"]], "failed": []}
+
+
 def _ok_runner(prompt, **kw):
     return AgentRunResult(ok=True, final_text="DeFi 是去中心化金融，见 [[DeFi]]。")
 
@@ -99,11 +104,11 @@ def _run(mcp, coro_fn, *, mode="legacy"):
 
 
 def test_tools_listed(kb_mcp):
-    """tools/list = 七个只读工具，且**无**任何写工具（决策P4.10-3/5/§7 写工具不存在）。"""
+    """tools/list = 八个只读工具，且**无**任何写工具（决策P4.10-3/5/§7 写工具不存在）。"""
     mcp = build_mcp(kb_mcp, runner=_ok_runner)
     res = _run(mcp, lambda c: c.list_tools())
     names = {t.name for t in res.tools}
-    assert names == {"search", "read_page", "list_pages", "graph", "health", "lint", "ask"}
+    assert names == {"list_kbs", "search", "read_page", "list_pages", "graph", "health", "lint", "ask"}
     # 写工具不是「注册后拒绝」，是**根本不注册**。
     for forbidden in ("ingest", "heal", "backfill", "raw", "upload", "write_file"):
         assert forbidden not in names
@@ -121,14 +126,14 @@ def test_every_tool_has_output_schema(kb_mcp):
 
 
 def test_every_tool_declares_read_only_annotations(kb_mcp):
-    """七个工具都经 `ToolAnnotations` 声明只读、非 destructive（决策P4.10-3 的线上表达）。
+    """八个工具都经 `ToolAnnotations` 声明只读、非 destructive（决策P4.10-3 的线上表达）。
 
     带只读门的客户端（agentao read-only 模式：`trust` + `readOnlyHint` 才放行）缺注解即一律拒——
     某只读记忆客户端曾因此调不动任何工具。wire 上走 camelCase，故断言 by_alias 形态。
     """
     mcp = build_mcp(kb_mcp, runner=_ok_runner)
     res = _run(mcp, lambda c: c.list_tools())
-    assert len(res.tools) == 7
+    assert len(res.tools) == 8
     for t in res.tools:
         assert t.annotations is not None, f"{t.name} 缺 ToolAnnotations"
         wire = t.annotations.model_dump(by_alias=True, exclude_none=True)
@@ -187,7 +192,7 @@ def test_search_structured_and_text_parsed_equal(kb_mcp):
     assert json.loads(r.content[0].text) == r.structured_content  # 文本块 parsed-equal
     # 与冷算 search_pages 经 search_result_dict 同形（薄壳、无逻辑分叉）。
     cold = search_result_dict(search_pages(kb_mcp / "wiki", "去中心化金融", limit=5))
-    assert r.structured_content == cold
+    assert r.structured_content == _as_mcp(kb_mcp, cold)
     assert r.structured_content["results"][0]["page"] == "wiki/entities/DeFi.md"
 
 
@@ -570,7 +575,7 @@ def test_search_uses_persistent_cache(kb_mcp, monkeypatch):
     # 两页内容页，首搜各 build 一次；第二搜全命中 memo → 不再 build。
     assert calls["build_doc"] == 2
     cold = search_result_dict(search_pages(kb_mcp / "wiki", "去中心化金融"))
-    assert a.structured_content == cold
+    assert a.structured_content == _as_mcp(kb_mcp, cold)
 
 
 def test_concurrent_searches_consistent(kb_mcp):
@@ -844,7 +849,7 @@ def test_stdio_subprocess_emits_only_jsonrpc_frames(kb_mcp):
     assert init["serverInfo"] == {"name": "guanlan", "version": __version__}
     # ④ 工具集与信封形状在真传输上同样成立（wire 仍 camelCase）。
     assert {t["name"] for t in by_id[2]["result"]["tools"]} == {
-        "search", "read_page", "list_pages", "graph", "health", "lint", "ask",
+        "list_kbs", "search", "read_page", "list_pages", "graph", "health", "lint", "ask",
     }
     call = by_id[3]["result"]
     assert call["isError"] is False and call["structuredContent"]["results"]
@@ -929,18 +934,18 @@ def test_direction_clarified_as_server():
 
 
 def test_build_mcp_allow_ask_gates_ask_only(kb_mcp):
-    """`allow_ask=False` → 六个零 LLM 工具、**无** ask；`True` → 七工具。六工具集合两档逐字节同。"""
-    six = _run(build_mcp(kb_mcp, runner=_ok_runner, allow_ask=False), lambda c: c.list_tools())
-    seven = _run(build_mcp(kb_mcp, runner=_ok_runner, allow_ask=True), lambda c: c.list_tools())
-    six_names = {t.name for t in six.tools}
-    seven_names = {t.name for t in seven.tools}
-    assert six_names == {"search", "read_page", "list_pages", "graph", "health", "lint"}
-    assert "ask" not in six_names
-    assert seven_names == six_names | {"ask"}
+    """`allow_ask=False` → 七个零 LLM 工具、**无** ask；`True` → 八工具。七工具集合两档逐字节同。"""
+    base = _run(build_mcp(kb_mcp, runner=_ok_runner, allow_ask=False), lambda c: c.list_tools())
+    full = _run(build_mcp(kb_mcp, runner=_ok_runner, allow_ask=True), lambda c: c.list_tools())
+    base_names = {t.name for t in base.tools}
+    full_names = {t.name for t in full.tools}
+    assert base_names == {"list_kbs", "search", "read_page", "list_pages", "graph", "health", "lint"}
+    assert "ask" not in base_names
+    assert full_names == base_names | {"ask"}
 
 
 def test_build_mcp_defaults_allow_ask_true(kb_mcp):
-    """`build_mcp` 默认 `allow_ask=True`（stdio 恒七工具，与 P4.10 等价、不因 P4.17 漂移）。"""
+    """`build_mcp` 默认 `allow_ask=True`（stdio 恒八工具，与 P4.10 等价、不因 P4.17 漂移）。"""
     res = _run(build_mcp(kb_mcp, runner=_ok_runner), lambda c: c.list_tools())
     assert "ask" in {t.name for t in res.tools}
 
@@ -964,7 +969,7 @@ def _capture_build(monkeypatch):
 
 
 def test_serve_mcp_stdio_default_registers_ask(kb_mcp, monkeypatch):
-    """默认（stdio）：allow_ask 传 True（七工具）、`mcp.run("stdio")`（决策P4.17-1/6）。"""
+    """默认（stdio）：allow_ask 传 True（八工具）、`mcp.run("stdio")`（决策P4.17-1/6）。"""
     from guanlan.errors import EXIT_OK
 
     captured = _capture_build(monkeypatch)
@@ -974,7 +979,7 @@ def test_serve_mcp_stdio_default_registers_ask(kb_mcp, monkeypatch):
 
 
 def test_serve_mcp_http_gates_ask_by_default(kb_mcp, monkeypatch):
-    """http 默认：allow_ask 传 False（六工具）；`--allow-ask` 才传 True（决策P4.17-6 公式）。"""
+    """http 默认：allow_ask 传 False（七工具）；`--allow-ask` 才传 True（决策P4.17-6 公式）。"""
     from guanlan.errors import EXIT_OK
 
     captured = _capture_build(monkeypatch)
@@ -1233,7 +1238,7 @@ def _running_http(app, host="127.0.0.1"):
 
 @pytest.mark.filterwarnings("ignore::DeprecationWarning")
 def test_http_end_to_end_roundtrip(kb_mcp):
-    """真 Streamable HTTP 往返：tools/list = 六个零 LLM 工具（无 ask）、search 结果与冷算同形。"""
+    """真 Streamable HTTP 往返：tools/list = 七个零 LLM 工具（无 ask）、search 结果与冷算同形。"""
     from mcp import ClientSession
 
     from guanlan.search import search_pages, search_result_dict
@@ -1253,10 +1258,10 @@ def test_http_end_to_end_roundtrip(kb_mcp):
         tools, res = asyncio.run(roundtrip(base))
 
     names = {t.name for t in tools.tools}
-    assert names == {"search", "read_page", "list_pages", "graph", "health", "lint"}
+    assert names == {"list_kbs", "search", "read_page", "list_pages", "graph", "health", "lint"}
     assert "ask" not in names  # http 默认门控
     cold = search_result_dict(search_pages(kb_mcp / "wiki", "去中心化金融"))
-    assert res.structured_content == cold  # 只换传输、无逻辑分叉
+    assert res.structured_content == _as_mcp(kb_mcp, cold)  # 只换传输、无逻辑分叉
 
 
 def test_http_serves_legacy_protocol_client(kb_mcp):
@@ -1363,7 +1368,7 @@ def test_http_serves_modern_protocol_client(kb_mcp):
 
     # 现代 era 上工具集与门控同形（http 默认无 ask，决策P4.17-3）。
     assert {t["name"] for t in tools["tools"]} == {
-        "search", "read_page", "list_pages", "graph", "health", "lint",
+        "list_kbs", "search", "read_page", "list_pages", "graph", "health", "lint",
     }
     assert gated["isError"] is True and "ask" in gated["content"][0]["text"]
     # wire 仍 camelCase；结构化信封与握手 era 一致。

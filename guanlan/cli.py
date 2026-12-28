@@ -276,6 +276,7 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
             auth_token_env=args.auth_token_env,
             allowed_host=args.allowed_host,
             allow_ask=args.allow_ask,
+            kbs=args.kb,
             model=args.model,
         )
     except GuanlanError as exc:
@@ -873,6 +874,13 @@ def _add_mcp_parser(sub, dir_parent) -> None:
         "（与『Agentao 作客户端的 Tool 注入』方向相反）",
     )
     p.add_argument("--model", default=None, help="覆盖 ask 工具的 Agentao 模型（仅 ask 用）")
+    p.add_argument(
+        "--kb",
+        action="append",
+        default=None,
+        metavar="ID=DIR",
+        help="一个服务挂多个知识库（可重复）：`--kb 制度=/srv/kb/a --kb 标准=/srv/kb/b`；不能与 -C 同用",
+    )
     # ── P4.17 Streamable HTTP 传输（默认 stdio，向后兼容硬约束，决策P4.17-1）──
     p.add_argument(
         "--transport",
@@ -1139,6 +1147,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--no-profile 不能与 --profile 同用")
     if getattr(args, "reader", False) and getattr(args, "profile", None) is not None:
         parser.error("--reader 不带问答画像，不能与 --profile 同用")
+    if getattr(args, "kb", None) and hasattr(args, "dir"):
+        parser.error("--kb 不能与 -C/--dir 同用：把要挂的库都写成 --kb ID=目录")
     # -C/--dir 用 SUPPRESS 默认（顶层与子命令共享），未给时统一回落到当前目录。
     if not hasattr(args, "dir"):
         args.dir = "."

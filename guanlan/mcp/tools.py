@@ -18,7 +18,9 @@
 from __future__ import annotations
 
 import functools
+import os
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -49,6 +51,7 @@ from ..runtime import AgentRunner, run_agent_task
 from ..search import CorpusCache, search_result_dict
 
 __all__ = [
+    "KbsEnvelope",
     "SearchEnvelope",
     "PageEnvelope",
     "PagesEnvelope",
@@ -56,7 +59,11 @@ __all__ = [
     "ReportEnvelope",
     "HealthEnvelope",
     "AskEnvelope",
+    "dir_label",
+    "pick_kb",
+    "tool_list_kbs",
     "tool_search",
+    "tool_search_kbs",
     "tool_read_page",
     "tool_list_pages",
     "tool_graph",
@@ -96,7 +103,24 @@ def _guard(name: str) -> Callable[[_F], _F]:
 # ───────────────────────── 返回类型（驱动 FastMCP output schema） ─────────────────────────
 
 
+class _KbRef(TypedDict):
+    kb_id: str
+    name: str
+
+
+class KbsEnvelope(TypedDict):
+    """`list_kbs` 信封：本服务挂的知识库（P4.38）。"""
+
+    kbs: list[_KbRef]
+
+
+class _KbFailure(TypedDict):
+    kb_id: str
+    error: str
+
+
 class _SearchHit(TypedDict):
+    kb_id: str
     page: str
     title: str
     type: str
@@ -105,13 +129,17 @@ class _SearchHit(TypedDict):
 
 
 class SearchEnvelope(TypedDict):
-    """`search` 信封：与 CLI `--json` / Web `/api/search` 经 `search_result_dict` 同形。"""
+    """`search` 信封：`search_result_dict` 的字段，另加每条的 `kb_id` 与查不了的库 `failed`（P4.38）。
+
+    多库时 `pages_searched` / `matched` 是各库之和，`results` 按库分组、不混排。
+    """
 
     ok: bool
     query: str
     pages_searched: int
     matched: int  # 过收录门槛的页数；results 只是其中 top-limit。
     results: list[_SearchHit]
+    failed: list[_KbFailure]
 
 
 class PageEnvelope(TypedDict):
@@ -167,14 +195,100 @@ class AskEnvelope(TypedDict):
     answer: str
 
 
+# ───────────────────────── 多库（P4.38，见 docs/P4.38-MCP多库.md） ─────────────────────────
+
+# 同时检索的库数上限。
+_SEARCH_WORKERS = 8
+
+
+def _known_kb(kbs: dict[str, Path], kb_id: str) -> Path:
+    root = kbs.get(kb_id)
+    if root is None:
+        raise ToolError(f"没有这个知识库：{kb_id}。可选：{'、'.join(kbs)}。")
+    return root
+
+
+def _live_kb(kb_id: str, root: Path) -> Path:
+    """服务运行中库目录被移走、卸载、没有读权限时明说，不当成「空库、没有命中」。
+
+    用 `scandir` 真打开一次，不用 `is_dir()`：后者遇权限、挂载错误会抛 `OSError`（3.14 前），
+    而目录在、却列不了时又返回真，随后 `rglob` 吞掉错误、得出空库。
+    """
+    try:
+        with os.scandir(root / "wiki"):
+            pass
+    except (FileNotFoundError, NotADirectoryError):
+        raise ToolError(f"知识库 {kb_id} 当前读不到（缺 wiki/ 目录）。") from None
+    except OSError as exc:
+        raise ToolError(f"知识库 {kb_id} 当前读不到（{exc.strerror or exc}）。") from exc
+    return root
+
+
+def pick_kb(kbs: dict[str, Path], kb_id: str) -> Path:
+    """单库工具选库：只挂一个库时可省略 `kb_id`；多库时省略即报错并列出可选项，不猜。"""
+    if not kb_id:
+        if len(kbs) > 1:
+            raise ToolError(f"本服务挂了多个知识库，请指定要用哪个。可选：{'、'.join(kbs)}。")
+        kb_id = next(iter(kbs))
+    return _live_kb(kb_id, _known_kb(kbs, kb_id))
+
+
+def dir_label(root: Path) -> str:
+    """目录名，供写进返回值。Linux 上非 UTF-8 的目录名带代理字符，原样返回会让整个结果无法转成 JSON。"""
+    return root.name.encode("utf-8", "replace").decode("utf-8")
+
+
+def tool_list_kbs(*, kbs: dict[str, Path]) -> KbsEnvelope:
+    return {"kbs": [{"kb_id": kb_id, "name": dir_label(root) or kb_id} for kb_id, root in kbs.items()]}
+
+
+@_guard("search")
+def tool_search_kbs(
+    query: object,
+    limit: object,
+    kb_ids: list[str] | None,
+    *,
+    kbs: dict[str, Path],
+    search_cache: CorpusCache,
+) -> SearchEnvelope:
+    """在选定的库（不给即全部）里各自 `tool_search`，按库分组拼起来；`limit` 是每库的条数。
+
+    不跨库混排：BM25 的 IDF 按各库语料算，两库的分数不可比。一个库失败只进 `failed`；全部失败才报错。
+    """
+    chosen = list(dict.fromkeys(kb_ids)) if kb_ids else list(kbs)
+    roots = [_known_kb(kbs, kb_id) for kb_id in chosen]  # 写错库名是调用方的错，整次报错、不进 failed
+
+    def one(kb_id: str, root: Path) -> dict | ToolError:
+        try:
+            wiki = _live_kb(kb_id, root) / "wiki"
+            return dict(tool_search(query, limit, search_cache=search_cache, wiki=wiki))
+        except ToolError as exc:
+            return exc
+
+    with ThreadPoolExecutor(max_workers=min(len(chosen), _SEARCH_WORKERS)) as pool:
+        outcomes = dict(zip(chosen, pool.map(one, chosen, roots)))
+    failed = [{"kb_id": k, "error": str(r)} for k, r in outcomes.items() if isinstance(r, ToolError)]
+    found = {k: r for k, r in outcomes.items() if not isinstance(r, ToolError)}
+    if not found:
+        raise ToolError("；".join(f["error"] for f in failed))
+    return {
+        "ok": True,
+        "query": next(iter(found.values()))["query"],
+        "pages_searched": sum(r["pages_searched"] for r in found.values()),
+        "matched": sum(r["matched"] for r in found.values()),
+        "results": [{"kb_id": k, **hit} for k, r in found.items() for hit in r["results"]],
+        "failed": failed,
+    }
+
+
 # ───────────────────────── 零 LLM 检索工具（无模型、可离线） ─────────────────────────
 
 
 @_guard("search")
 def tool_search(
     query: object, limit: object, *, search_cache: CorpusCache, wiki: Path
-) -> SearchEnvelope:
-    """确定性整页召回（BM25 + CJK 2-gram + 标题/别名加权），复用 P5.0 内核 + P5.1 长驻 cache。
+) -> dict[str, Any]:
+    """单个库的确定性整页召回（BM25 + CJK 2-gram + 标题/别名加权），复用 P5.0 内核 + P5.1 长驻 cache。
 
     `search_cache.search(wiki, q, limit=lim)`——走 server 级 `CorpusCache` 单一入口（P5.3 决策P5.3-4：
     内部配好 corpus + 反链文档先验 + 打分，无从漏传 inlinks），与 P5.1 Web 同款性能路径（corpus 按
@@ -196,7 +310,7 @@ def tool_search(
     # inlinks 而静默丢重排；反链由语料签名 memo（签名变才 build_graph）。
     result = search_cache.search(wiki, query, limit=lim)
     # search_result_dict 是 CLI/Web/MCP 三处字段 + 取整单一归口（决策P5.1-4 / P4.10-10）。
-    return search_result_dict(result)  # type: ignore[return-value]
+    return search_result_dict(result)
 
 
 def _safe_wiki_file(root: Path, rel: str) -> Path:

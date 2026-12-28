@@ -38,6 +38,7 @@ guanlan -C my-wiki mcp --transport http \
 | `--auth-token-env ENVVAR` | — | Read the bearer token from this env var (**never** CLI plaintext / on disk) |
 | `--allowed-host HOST[:PORT]` | — | Extra allowed `Host` header (repeatable); a reverse-proxy's external domain must be added explicitly |
 | `--allow-ask` | off | Over HTTP, explicitly expose the expensive `ask` tool (stdio always exposes it) |
+| `--kb ID=DIR` | — | Mount several KBs (repeatable), see "One server, several knowledge bases" below |
 | `--model` | — | Override the Agentao model for the `ask` tool (**`ask` only**) |
 
 ### HTTP safe defaults (the red lines to remember)
@@ -45,9 +46,53 @@ guanlan -C my-wiki mcp --transport http \
 - **Binds only `127.0.0.1` by default**: same posture as the Web host — loopback is the trust boundary.
 - **Non-loopback requires a token**: when `--host` is non-loopback (e.g. `0.0.0.0`), you **must** supply a bearer token via `--auth-token-env`, or it **refuses to start** — never expose an unauthenticated wiki on the network. The token is read only from the env var (blank / unset is rejected).
 - **Wildcard binds must declare the external Host**: when binding `0.0.0.0`/`::`, you must name the domain / IP clients use via `--allowed-host`, otherwise DNS-rebinding protection rejects every remote request (this case refuses to start with a hint, rather than being silently unreachable).
-- **`ask` is off the network by default**: over HTTP only the **six zero-LLM tools** are exposed; `ask` spawns a paid LLM subprocess (a cost / DoS surface), so it takes an explicit `--allow-ask`.
+- **`ask` is off the network by default**: over HTTP only the **seven zero-LLM tools** are exposed; `ask` spawns a paid LLM subprocess (a cost / DoS surface), so it takes an explicit `--allow-ask`.
 - **Stateless**: HTTP runs in stateless mode (no `Mcp-Session-Id`, no event replay).
 - **TLS is external**: the server itself only speaks plaintext HTTP; for cross-machine encryption put a reverse proxy (caddy/nginx) or SSH tunnel in front to terminate TLS and forward to `127.0.0.1:8766`.
+
+## One server, several knowledge bases
+
+Use the repeatable `--kb ID=DIR` instead of `-C` (they can't be combined). It works over stdio and HTTP:
+
+```bash
+guanlan mcp --transport http --kb policy=/srv/kb/a --kb standards=/srv/kb/b
+```
+
+The ID is the `kb_id` in the interface. It may contain letters (Chinese included), digits, `_`, `-` and `.`. If a directory moves, change the path and keep the ID. Each knowledge base still keeps its own `raw/`, `wiki/` and graph in its own directory.
+
+| Tool | Arguments with several KBs | Extra fields returned |
+|---|---|---|
+| `list_kbs` | none | `kbs`: `kb_id` and `name` (directory name) for each |
+| `search` | `kb_ids`: which to search, all if omitted; `limit` is **per KB** | `kb_id` on each hit; `failed`: KBs that couldn't be searched, with `kb_id` and `error` |
+| `read_page` / `list_pages` / `graph` / `health` / `lint` | `kb_id`: exactly one, required | none |
+| `ask` | `kb_ids`: required, only one for now | none |
+
+- A missing or unknown ID is an error that lists the available ones. With a single KB you can omit it everywhere.
+- Hits are **grouped by KB, not interleaved**: scores from two KBs aren't comparable. `pages_searched` and `matched` are totals.
+- If one KB can't be read, the others still return and the reason goes in `failed`. It is an error only when every selected KB fails.
+- **No per-KB permissions**: one token can query every KB on the server. Run separate servers if you need isolation.
+
+A full exchange (list, search, read), showing `arguments` and results:
+
+```jsonc
+// tools/call list_kbs {}
+{ "kbs": [ { "kb_id": "policy", "name": "a" }, { "kb_id": "standards", "name": "b" } ] }
+
+// tools/call search { "query": "管理办法", "kb_ids": ["policy", "standards"], "limit": 5 }
+{ "ok": true, "query": "管理办法", "pages_searched": 2, "matched": 2,
+  "results": [
+    { "kb_id": "policy", "page": "wiki/sources/管理办法.md", "title": "管理办法", "type": "source", "score": 1.57, "snippet": "…" },
+    { "kb_id": "standards", "page": "wiki/sources/管理办法.md", "title": "管理办法", "type": "source", "score": 1.57, "snippet": "…" } ],
+  "failed": [] }
+
+// tools/call read_page { "kb_id": "policy", "path": "wiki/sources/管理办法.md" }
+{ "path": "wiki/sources/管理办法.md", "title": "管理办法", "content": "…" }
+
+// If you want GuanLan to answer (HTTP needs --allow-ask): tools/call ask { "question": "…", "kb_ids": ["policy"] }
+{ "answer": "… [[管理办法]] …" }
+```
+
+For now, an answer that spans several KBs is up to the client, using `search` and `read_page`.
 
 ## Register in a client
 
@@ -84,7 +129,8 @@ On the server side, put caddy/nginx in front to terminate TLS and forward to `12
 
 | Tool | LLM? | Meaning |
 |---|---|---|
-| `search` | no | Full-page recall (reuses the `guanlan search` kernel) |
+| `list_kbs` | no | List the knowledge bases this server mounts (`kb_id`, name) |
+| `search` | no | Full-page recall (reuses the `guanlan search` kernel); each hit carries its `kb_id` |
 | `read_page` | no | Read a wiki page: by `path` (the `page` field from `search`, with path-traversal protection) or by `name` (page name, alias, or the text of a `[[link]]`, resolved like `check` does, so you can follow links without another `search`). Pass exactly one |
 | `list_pages` | no | List content pages |
 | `graph` | no | Graph (nodes/edges/communities/topology stats) |
@@ -92,7 +138,7 @@ On the server side, put caddy/nginx in front to terminate TLS and forward to `12
 | `lint` | no | Lint report |
 | `ask` | **yes** | Ask the knowledge base (reuses the CLI-query read-only subprocess path) |
 
-> **stdio exposes all seven**; **HTTP exposes only the six zero-LLM tools by default** — `ask` appears only with `--allow-ask`. The six zero-LLM tools reuse the same kernels as the Web read endpoints; `ask` runs the read-only subprocess (so the P4-8 embedding pitfalls don't apply).
+> **stdio exposes all eight**; **HTTP exposes only the seven zero-LLM tools by default** — `ask` appears only with `--allow-ask`. The zero-LLM tools reuse the same kernels as the Web read endpoints; `ask` runs the read-only subprocess (so the P4-8 embedding pitfalls don't apply).
 
 ## Skills (remote skills)
 

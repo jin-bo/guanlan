@@ -43,10 +43,12 @@ from __future__ import annotations
 import functools
 import hmac
 import os
+import re
 from pathlib import Path
 
 import anyio
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 
@@ -60,18 +62,22 @@ from .skills import GuanlanSkills, load_query_skill
 from .tools import (
     AskEnvelope,
     GraphEnvelope,
+    KbsEnvelope,
     PageEnvelope,
     PagesEnvelope,
     HealthEnvelope,
     ReportEnvelope,
     SearchEnvelope,
+    dir_label,
+    pick_kb,
     tool_ask,
     tool_graph,
     tool_health,
+    tool_list_kbs,
     tool_list_pages,
     tool_lint,
     tool_read_page,
-    tool_search,
+    tool_search_kbs,
 )
 
 __all__ = ["build_mcp", "serve_mcp"]
@@ -88,7 +94,7 @@ _INSTRUCTIONS = (
 
 # 只读契约（决策P4.10-3）经 MCP `ToolAnnotations` 显式告知客户端：带只读门的客户端（如 agentao
 # read-only 模式）只放行 `readOnlyHint=true` 且非 destructive 的工具，缺注解即一律拒——某只读
-# 记忆客户端正是撞在这里。六个零 LLM 工具只读 + 幂等 + 闭域；`ask` 同样只读，但综合结果不幂等、且会调
+# 记忆客户端正是撞在这里。零 LLM 工具只读 + 幂等 + 闭域；`ask` 同样只读，但综合结果不幂等、且会调
 # 外部 LLM（openWorld）。
 _READ_ONLY = ToolAnnotations(
     read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False
@@ -126,9 +132,40 @@ _ASK_DESC = (
     "**不是检索面的替代**——优先 `search`+`read_page` 自行综合，仅当需要观澜式带引用综合时才用它。"
 )
 
+_LIST_KBS_DESC = "列出本服务挂的知识库（`kb_id` 与名称）。只有一个库时用不到它。纯读、不写盘。"
+
+# 只在挂了多个库时追加到说明里：单库客户端看到的文字不变。
+_MULTI_SEARCH = " 本服务挂了多个库：`kb_ids` 选要查的库，不给即查全部；`limit` 是每库条数，结果按库分组，查不了的库列在 `failed`。"
+_MULTI_ONE = " 本服务挂了多个库，必须用 `kb_id` 指定一个。"
+_MULTI_ASK = " 本服务挂了多个库，必须用 `kb_ids` 指定，目前一次只能给一个。"
+
+# 库标识会写进引用 `[[库:页]]`，故不许含 `:`、`[`、`]`、空白等；`\w` 含中文。
+_KB_ID_RE = re.compile(r"[\w.-]+")
+
+
+def parse_kbs(specs: list[str]) -> dict[str, Path]:
+    """`--kb ID=目录`（可重复）→ {kb_id: 库根}；写法不对、标识或目录重复、目录无效都拒启（P4.38）。"""
+    kbs: dict[str, Path] = {}
+    for spec in specs:
+        kb_id, sep, path = spec.partition("=")
+        if not sep or not path or not _KB_ID_RE.fullmatch(kb_id):
+            raise GuanlanError(
+                f"--kb 写法不对：{spec}。应为 `--kb 标识=目录`，标识只能用文字、数字、`_`、`-`、`.`。"
+            )
+        if kb_id in kbs:
+            raise GuanlanError(f"--kb 标识重复：{kb_id}。")
+        root = require_kb_root(path, writable=False)
+        for other, mounted in kbs.items():
+            # 多半是抄错目录：放行会把同一篇当成两个库的来源。用 samefile 不比字符串：大小写不敏感的盘上
+            # （macOS/Windows）`resolve` 不规范化大小写，写法不同也可能是同一目录。
+            if os.path.samefile(mounted, root):
+                raise GuanlanError(f"--kb {other} 与 {kb_id} 指向同一个目录：{root}。")
+        kbs[kb_id] = root
+    return kbs
+
 
 def build_mcp(
-    root: Path,
+    root: Path | dict[str, Path],
     *,
     model: str | None = None,
     runner: AgentRunner | None = None,
@@ -137,20 +174,26 @@ def build_mcp(
 ) -> MCPServer:
     """构造注册了只读工具的 MCPServer（不跑事件循环，供测试直接 `call_tool`）。
 
+    `root` 是单个库根，或多库的 `{kb_id: 库根}`（P4.38）；单个库根的 `kb_id` 取目录名。
+
     `search_cache` 缺省新建一个长驻 `CorpusCache`（决策P4.10-11）——`search` 工具的多次调用复用它、
     只重建变更页。`model` 仅 `ask` 用（覆盖其 Agentao 模型）；`runner` 注入点供测试打桩、不打真实 LLM。
 
-    `allow_ask`（P4.17 唯一增量，决策P4.17-11）：六个零 LLM 只读工具**无条件注册**（与 P4.10 逐字节同）；
-    仅 `ask` 的注册包进 `if allow_ask:`。stdio 传输恒传 `True`（七工具，与 P4.10 等价）；http 传输默认
-    `False`（六工具），须 `--allow-ask` 显式补 `ask`（决策P4.17-6：不把昂贵 LLM 工具默认放上网络面）。
+    `allow_ask`（P4.17 唯一增量，决策P4.17-11）：零 LLM 只读工具**无条件注册**；
+    仅 `ask` 的注册包进 `if allow_ask:`。stdio 传输恒传 `True`；http 传输默认
+    `False`，须 `--allow-ask` 显式补 `ask`（决策P4.17-6：不把昂贵 LLM 工具默认放上网络面）。
     传输/绑定/鉴权一律不进 build_mcp——那些全在 `serve_mcp`（保 build_mcp 单一职责，决策P4.17-11）。
     """
     # 归一化根（决策P4.10-9）：`_safe_wiki_file` 内部 `.resolve()` 后做 `relative_to(root)`——root
     # 未 resolve 时（如 macOS /var→/private/var 符号链接、或直建测试传相对路径）会 ValueError。
     # serve_mcp 经 require_kb_root 已 resolve，这里对**直建调用**再兜一层，保 read_page 路径口径稳定。
-    root = Path(root).resolve()
+    if isinstance(root, dict):
+        kbs = {kb_id: Path(p).resolve() for kb_id, p in root.items()}
+    else:
+        single = Path(root).resolve()
+        kbs = {dir_label(single) or "kb": single}
+    multi = len(kbs) > 1
     cache = search_cache if search_cache is not None else CorpusCache()
-    wiki = root / "wiki"
     startup_model = model  # 闭包捕获启动 --model：ask 工具的 `model` 入参会同名遮蔽，须先存别名。
     # log_level=WARNING：压掉 MCPServer 每请求一行的 INFO（"Processing request…"）。这些走 **stderr**
     # （非协议通道，不破 stdio 帧），但对直接拉起本 server 的客户端是噪声；降到 WARNING 更像个好公民。
@@ -164,66 +207,84 @@ def build_mcp(
     mcp = MCPServer(
         "guanlan",
         version=__version__,
-        instructions=_INSTRUCTIONS,
+        instructions=_INSTRUCTIONS
+        + (f"本服务挂了多个知识库，`kb_id` 为：{'、'.join(kbs)}。" if multi else ""),
         log_level="WARNING",
         extensions=[GuanlanSkills(bundle)] if bundle is not None else [],
     )
 
-    # 七个工具一律 async：阻塞核逻辑卸 to_thread（决策P4.10-15/决策P4.18-5——v2 会把同步 handler 自动卸
+    # 各工具一律 async：阻塞核逻辑卸 to_thread（决策P4.10-15/决策P4.18-5——v2 会把同步 handler 自动卸
     # worker thread，但我们保留显式卸载：零行为风险，且 ask 的慢子进程仍须自己控）；返回类型注解
     # （TypedDict）驱动 SDK 自动生成 output schema → structuredContent + JSON 文本块兜底（决策P4.10-10）。
 
-    @mcp.tool(name="search", description=_SEARCH_DESC, annotations=_READ_ONLY)
-    async def search(query: str, limit: int = 10) -> SearchEnvelope:
+    @mcp.tool(name="list_kbs", description=_LIST_KBS_DESC, annotations=_READ_ONLY)
+    async def list_kbs() -> KbsEnvelope:
+        return tool_list_kbs(kbs=kbs)
+
+    @mcp.tool(
+        name="search", description=_SEARCH_DESC + (_MULTI_SEARCH if multi else ""), annotations=_READ_ONLY
+    )
+    async def search(query: str, limit: int = 10, kb_ids: list[str] | None = None) -> SearchEnvelope:
         return await anyio.to_thread.run_sync(
-            functools.partial(tool_search, query, limit, search_cache=cache, wiki=wiki)
+            functools.partial(tool_search_kbs, query, limit, kb_ids, kbs=kbs, search_cache=cache)
         )
 
-    @mcp.tool(name="read_page", description=_READ_PAGE_DESC, annotations=_READ_ONLY)
-    async def read_page(path: str = "", name: str = "") -> PageEnvelope:
+    one = _MULTI_ONE if multi else ""
+
+    async def on_kb(tool, kb_id: str, *args, **kwargs):
+        """在工作线程里选库并跑单库工具：选库要探目录，库在网络盘上卡住时不能拖住事件循环。"""
+        return await anyio.to_thread.run_sync(
+            lambda: tool(*args, root=pick_kb(kbs, kb_id), **kwargs)
+        )
+
+    @mcp.tool(name="read_page", description=_READ_PAGE_DESC + one, annotations=_READ_ONLY)
+    async def read_page(path: str = "", name: str = "", kb_id: str = "") -> PageEnvelope:
         # P4.24：`name` 是新增的可选入参（按页名顺链）；只传 `path` 的旧调用字节等价（决策P4.24-12）。
         # 注解**必须是纯 `str`**、不能写 `str | None`：SDK 对非纯 str 注解的入参会先 `json.loads`，解析出
         # 列表/对象/布尔/null 就替换原值——`name="[[2024]]"` 会变成列表、`name="null"` 会变成 None。
         # 故用空串表「未提供」（代价：`path=""` 从「越界」改报「须恰好提供一个」，两者都是错误返回）。
-        return await anyio.to_thread.run_sync(
-            functools.partial(tool_read_page, path or None, name or None, root=root)
-        )
+        return await on_kb(tool_read_page, kb_id, path or None, name or None)
 
-    @mcp.tool(name="list_pages", description=_LIST_PAGES_DESC, annotations=_READ_ONLY)
-    async def list_pages() -> PagesEnvelope:
-        return await anyio.to_thread.run_sync(functools.partial(tool_list_pages, root=root))
+    @mcp.tool(name="list_pages", description=_LIST_PAGES_DESC + one, annotations=_READ_ONLY)
+    async def list_pages(kb_id: str = "") -> PagesEnvelope:
+        return await on_kb(tool_list_pages, kb_id)
 
-    @mcp.tool(name="graph", description=_GRAPH_DESC, annotations=_READ_ONLY)
-    async def graph() -> GraphEnvelope:
-        return await anyio.to_thread.run_sync(functools.partial(tool_graph, root=root))
+    @mcp.tool(name="graph", description=_GRAPH_DESC + one, annotations=_READ_ONLY)
+    async def graph(kb_id: str = "") -> GraphEnvelope:
+        return await on_kb(tool_graph, kb_id)
 
-    @mcp.tool(name="health", description=_HEALTH_DESC, annotations=_READ_ONLY)
-    async def health() -> HealthEnvelope:
-        return await anyio.to_thread.run_sync(functools.partial(tool_health, root=root))
+    @mcp.tool(name="health", description=_HEALTH_DESC + one, annotations=_READ_ONLY)
+    async def health(kb_id: str = "") -> HealthEnvelope:
+        return await on_kb(tool_health, kb_id)
 
-    @mcp.tool(name="lint", description=_LINT_DESC, annotations=_READ_ONLY)
-    async def lint() -> ReportEnvelope:
-        return await anyio.to_thread.run_sync(functools.partial(tool_lint, root=root))
+    @mcp.tool(name="lint", description=_LINT_DESC + one, annotations=_READ_ONLY)
+    async def lint(kb_id: str = "") -> ReportEnvelope:
+        return await on_kb(tool_lint, kb_id)
 
     # `ask` 是唯一 LLM 工具：stdio 恒注册（allow_ask=True）；http 默认不注册（决策P4.17-6）——
     # 任意能连到端口的客户端都能触发付费 LLM 子进程 = 成本/DoS 放大 + 子进程写探问放大，故须
-    # `--allow-ask` 显式承担。六个零 LLM 工具已无条件注册在上、与此门无关。
+    # `--allow-ask` 显式承担。零 LLM 工具已无条件注册在上、与此门无关。
     if allow_ask:
 
-        @mcp.tool(name="ask", description=_ASK_DESC, annotations=_READ_ONLY_ASK)
-        async def ask(question: str, model: str | None = None) -> AskEnvelope:
+        @mcp.tool(
+            name="ask", description=_ASK_DESC + (_MULTI_ASK if multi else ""), annotations=_READ_ONLY_ASK
+        )
+        async def ask(
+            question: str, model: str | None = None, kb_ids: list[str] | None = None
+        ) -> AskEnvelope:
+            chosen = list(dict.fromkeys(kb_ids or [""]))
+            if len(chosen) > 1:
+                raise ToolError("ask 目前一次只能问一个知识库；跨库请用 `search` + `read_page` 自行综合。")
             # ask 子进程可数十秒，须卸 to_thread——否则一次 ask 饿死并发廉价 search（决策P4.10-15）。
             # model（工具入参）or startup_model（启动 --model）or None，在 tool_ask 内解析（决策P4.10-5）。
-            return await anyio.to_thread.run_sync(
-                functools.partial(
-                    tool_ask,
-                    question,
-                    model,
-                    root=root,
-                    startup_model=startup_model,
-                    runner=runner,
-                    search_cache=cache,  # 宿主召回复用 server 级（已预热的）cache，免每问全库冷算
-                )
+            return await on_kb(
+                tool_ask,
+                chosen[0],
+                question,
+                model,
+                startup_model=startup_model,
+                runner=runner,
+                search_cache=cache,  # 宿主召回复用 server 级（已预热的）cache，免每问全库冷算
             )
 
     return mcp
@@ -400,6 +461,7 @@ def serve_mcp(
     auth_token_env: str | None = None,
     allowed_host: list[str] | None = None,
     allow_ask: bool = False,
+    kbs: list[str] | None = None,
     model: str | None = None,
     runner: AgentRunner | None = None,
 ) -> int:
@@ -411,10 +473,12 @@ def serve_mcp(
     前置 `require_kb_root(writable=False)`（只需 `wiki/` 在）可能抛 `GuanlanError(EXIT_USAGE)`、由 CLI
     捕获转退出码（决策P4.10-3/7）。**绑定红线（决策P4.17-2）**：`--host` 非环回时**必须**经
     `--auth-token-env <ENVVAR>` 提供 bearer token（从环境变量读、绝不命令行明文/落盘），否则拒启
-    `EXIT_USAGE`、不监听任何端口。`--allow-ask` 默认 `False`：stdio 恒七工具，http 默认六、`--allow-ask`
-    才补 `ask`（决策P4.17-6）。
+    `EXIT_USAGE`、不监听任何端口。`--allow-ask` 默认 `False`：stdio 恒有 `ask`，http 须 `--allow-ask`
+    才有（决策P4.17-6）。
+
+    `kbs`（P4.38）：`--kb ID=目录` 的原始写法；给了就挂这些库、不看 `root`。
     """
-    kb = require_kb_root(root, writable=False)
+    target = parse_kbs(kbs) if kbs else require_kb_root(root, writable=False)
     if transport not in ("stdio", "http"):  # argparse 已 choices 约束；直建调用兜底。
         raise GuanlanError(f"未知 --transport：{transport}（应为 stdio 或 http）")
 
@@ -453,10 +517,11 @@ def serve_mcp(
     # 自建 `CorpusCache` 并后台预热（daemon、失败静默，归口 `prewarm_async`），把冷算移出客户端首搜关键
     # 路径；预热只读 wiki/、零写盘、不碰 stdout（stdio 帧洁净不破，决策P4.10-13）。http 同样受益。
     cache = CorpusCache()
-    cache.prewarm_async(kb / "wiki")
-    # ask 门控（决策P4.17-6）：stdio 永远七工具；http 默认六工具，--allow-ask 才七。
+    for kb in target.values() if isinstance(target, dict) else (target,):
+        cache.prewarm_async(kb / "wiki")
+    # ask 门控（决策P4.17-6）：stdio 恒有 ask；http 须 --allow-ask。
     mcp = build_mcp(
-        kb,
+        target,
         model=model,
         runner=runner,
         search_cache=cache,

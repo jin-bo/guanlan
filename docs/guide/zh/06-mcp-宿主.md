@@ -38,6 +38,7 @@ guanlan -C my-wiki mcp --transport http \
 | `--auth-token-env ENVVAR` | — | 从该环境变量读 bearer token(**绝不**命令行明文 / 落盘) |
 | `--allowed-host HOST[:PORT]` | — | 额外放行的 `Host` 头(可重复);反代对外域名须显式补 |
 | `--allow-ask` | 关 | HTTP 下显式暴露昂贵的 `ask` 工具(stdio 恒暴露) |
+| `--kb ID=DIR` | — | 挂多个库(可重复),见下文「一个服务挂多个库」 |
 | `--model` | — | 覆盖 `ask` 工具的 Agentao 模型(**仅 `ask` 用**) |
 
 ### HTTP 安全默认(记住这几条红线)
@@ -45,9 +46,53 @@ guanlan -C my-wiki mcp --transport http \
 - **默认只绑 `127.0.0.1`**:与 Web 宿主同姿态,靠环回作信任边界。
 - **非环回强制 token**:`--host` 非环回(如 `0.0.0.0`)时**必须**经 `--auth-token-env` 提供 bearer token,否则**拒绝启动**——绝不把无鉴权的 wiki 裸暴露到网络。token 只从环境变量读(空白 / 未设置一律拒启)。
 - **绑通配符须声明对外 Host**:绑 `0.0.0.0`/`::` 时必须用 `--allowed-host` 指明客户端连接用的域名 / IP,否则 DNS-rebinding 防护会拒掉所有远程请求(此情形直接拒启并提示,替代"起而不可达")。
-- **`ask` 默认不上网**:HTTP 下默认只暴露**六个零-LLM 工具**;`ask` 会拉起付费 LLM 子进程(成本 / DoS 面),须 `--allow-ask` 显式开。
+- **`ask` 默认不上网**:HTTP 下默认只暴露**七个零-LLM 工具**;`ask` 会拉起付费 LLM 子进程(成本 / DoS 面),须 `--allow-ask` 显式开。
 - **无状态**:HTTP 走 stateless 模式(无 `Mcp-Session-Id`、无事件重放)。
 - **TLS 外置**:本体只出明文 HTTP;跨机加密请前置反代(caddy/nginx)或 SSH 隧道终止 TLS,转发到 `127.0.0.1:8766`。
+
+## 一个服务挂多个库
+
+用可重复的 `--kb 标识=目录` 代替 `-C`(两者不能同用),stdio 与 HTTP 都支持:
+
+```bash
+guanlan mcp --transport http --kb 制度=/srv/kb/a --kb 标准=/srv/kb/b
+```
+
+标识就是接口里的 `kb_id`,只能用文字、数字、`_`、`-`、`.`;目录搬家时改路径、保留标识即可。各库的 `raw/`、`wiki/`、图谱仍各在自己的目录里。
+
+| 工具 | 多库时的参数 | 返回里多出的字段 |
+|---|---|---|
+| `list_kbs` | 无 | `kbs`:每项 `kb_id`、`name`(目录名) |
+| `search` | `kb_ids`:要查的库,不给即全部;`limit` 是**每库**条数 | 每条结果的 `kb_id`;`failed`:查不了的库,每项 `kb_id`、`error` |
+| `read_page` / `list_pages` / `graph` / `health` / `lint` | `kb_id`:必填一个 | 无 |
+| `ask` | `kb_ids`:必填,目前只能给一个 | 无 |
+
+- 漏给或写错标识会报错并列出可选的库。只挂一个库时都可以不给。
+- 多库结果**按库分组、不混排**:两个库的 `score` 不可比。`pages_searched`、`matched` 是各库之和。
+- 某个库读不到时,其他库照常返回,原因写在 `failed`;选中的库全部失败才报错。
+- **不按库分权限**:一个 token 能查这个服务上的所有库。需要隔离就分开起服务。
+
+一次完整调用(列库 → 选库检索 → 读页),`arguments` 与返回内容如下:
+
+```jsonc
+// tools/call list_kbs {}
+{ "kbs": [ { "kb_id": "制度", "name": "a" }, { "kb_id": "标准", "name": "b" } ] }
+
+// tools/call search { "query": "管理办法", "kb_ids": ["制度", "标准"], "limit": 5 }
+{ "ok": true, "query": "管理办法", "pages_searched": 2, "matched": 2,
+  "results": [
+    { "kb_id": "制度", "page": "wiki/sources/管理办法.md", "title": "管理办法", "type": "source", "score": 1.57, "snippet": "…" },
+    { "kb_id": "标准", "page": "wiki/sources/管理办法.md", "title": "管理办法", "type": "source", "score": 1.57, "snippet": "…" } ],
+  "failed": [] }
+
+// tools/call read_page { "kb_id": "制度", "path": "wiki/sources/管理办法.md" }
+{ "path": "wiki/sources/管理办法.md", "title": "管理办法", "content": "…" }
+
+// 需要观澜代答时(HTTP 须 --allow-ask):tools/call ask { "question": "采购要几家比价?", "kb_ids": ["制度"] }
+{ "answer": "… [[管理办法]] …" }
+```
+
+跨库的综合回答目前由客户端用 `search` + `read_page` 自己完成。
 
 ## 在客户端注册
 
@@ -84,7 +129,8 @@ guanlan -C my-wiki mcp --transport http \
 
 | 工具 | LLM? | 说明 |
 |---|---|---|
-| `search` | 否 | 整页召回(复用 `guanlan search` 内核) |
+| `list_kbs` | 否 | 列出本服务挂的知识库(`kb_id`、名称) |
+| `search` | 否 | 整页召回(复用 `guanlan search` 内核);每条结果带 `kb_id` |
 | `read_page` | 否 | 读一篇 wiki 页:按 `path`(`search` 结果里的 `page` 字段,带路径穿越防护)或按 `name`(页名、别名或正文里 `[[链接]]` 的文字,与 `check` 同一套解析,顺链不必再 `search`),两者恰好给一个 |
 | `list_pages` | 否 | 列出内容页 |
 | `graph` | 否 | 图谱(节点/边/社区/拓扑统计) |
@@ -92,7 +138,7 @@ guanlan -C my-wiki mcp --transport http \
 | `lint` | 否 | lint 报告 |
 | `ask` | **是** | 对知识库提问(复用 CLI-query 只读子进程路径) |
 
-> **stdio 暴露全部七个**;**HTTP 默认只六个零-LLM 工具**,`ask` 需 `--allow-ask` 才出现。六个零-LLM 工具复用与 Web 读端点相同的内核;`ask` 走只读子进程(故 P4-8 嵌入坑不适用)。
+> **stdio 暴露全部八个**;**HTTP 默认只七个零-LLM 工具**,`ask` 需 `--allow-ask` 才出现。零-LLM 工具复用与 Web 读端点相同的内核;`ask` 走只读子进程(故 P4-8 嵌入坑不适用)。
 
 ## Skills(远端技能)
 
