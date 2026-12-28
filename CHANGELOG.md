@@ -7,6 +7,7 @@
 
 ### 新增
 
+- **Linux 部署与备份恢复**（#300，`docs/guide/zh/09-linux-部署.md`、`deploy/`）：systemd 单元、停写备份与恢复脚本、中英指南。备份含知识库、入库任务状态和 Web 任务的回滚前像，不含 `.env` 与凭据；恢复不覆盖已有的库，中断的导入可续跑，已完成的不重复入库。CI 在 Ubuntu 虚拟机上实跑整个流程（`tests/deploy/drill.sh`）。
 - **远程 MCP 服务可探活、有失败日志**（#300，`guanlan/mcp/oplog.py`）：新增 `GET /healthz`，全部库可读返回 `200 ok`，否则 `503 unavailable`。它免 token，但仍校验 Host / Origin，响应里不写是哪个库。工具失败时服务端 stderr 记一行：工具、库、错误分类、耗时；多库中部分失败、跨库 `ask` 汇总降级也会记。不记问题正文、错误原文和 token。HTTP 服务监听成功后另记一行启动日志。stdio 没有启动日志。
 - **MCP 返回结构化引用**（#298，`guanlan/citations.py`）：`ask` 的 `citations` 按答案中的原样引用文本给出 Wiki 页、来源文档、文档版本，有行号时另给原文行号、PDF 页码和章节；`search` 命中 source 页时附 `citation`；`read_page` 传 `with_citations=true` 才返回（有的页引用比正文还长）。外部应用可用 `source_sha256` 认出自己手里的原件。原文与记录的版本对不上时不给位置。答案正文和原有字段不变。见 `docs/P4.39-结构化引用.md`。
 - **一键入库可跳过入库失败的篇目**（#295，`guanlan/oneclick.py`）：某一篇一直失败时，以前只能反复重试或放弃整个任务，后面的篇目和新的导入都被挡住。现在 `guanlan import --resume --skip-failed` 或 Web 暂停卡上的「跳过失败篇并继续」会跳过它、接着入后面的；完成时列出跳过的篇目和补入命令。失败仍默认暂停，不自动跳过；失败时已写下的 wiki 内容不会撤回，请跑一次 `guanlan check`。

@@ -52,6 +52,8 @@ guanlan -C my-wiki mcp --transport http \
 
 ### Health check and logs
 
+> To run it as a Linux service, with backup and restore, see [Linux deployment](09-linux-deployment.md).
+
 `GET /healthz` is for monitors and load balancers, and needs **no token**:
 
 | Situation | Response |

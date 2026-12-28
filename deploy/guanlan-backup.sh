@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+# 观澜知识库的停写备份与恢复（Linux）。用法见 docs/guide/zh/09-linux-部署.md。
+#
+#   guanlan-backup.sh backup  <知识库目录> <备份存放目录>
+#   guanlan-backup.sh restore <某次备份的目录>
+#
+# 每次备份是一个目录：manifest、kb.tar.gz（整个知识库，不含 .env）、jobs.tar.gz（Web 任务回滚用的前像）、SHA256SUMS。
+# 以 root 或知识库属主运行。
+set -euo pipefail
+umask 077
+
+die() { echo "✋ $*" >&2; exit 1; }
+
+usage() {
+  cat >&2 <<'USAGE'
+用法：
+  guanlan-backup.sh backup  <知识库目录> <备份存放目录> [选项]
+  guanlan-backup.sh restore <某次备份的目录> [选项]
+选项：
+  --jobs-home DIR   前像根目录；服务设了 GUANLAN_JOBS_HOME 时必须给同一个值（默认 <属主主目录>/.guanlan/jobs）
+  --owner USER      仅 restore：恢复后的属主（默认沿用备份时的用户名）
+  --ignore-running  正在运行的观澜服务用的是别的知识库，确认与本次无关
+USAGE
+  exit 2
+}
+
+# 正在运行的观澜服务（$1 = 子命令的正则）。库锁拦得住入库，但 Web 在锁外也会写任务记录。
+running() { pgrep -af "guanlan(\.cli)?( .*)? ($1)( |\$)" || true; }
+
+home_of() {
+  local home
+  home=$(getent passwd "$1" | cut -d: -f6)
+  [ -n "$home" ] || die "本机没有用户 $1。"
+  printf '%s\n' "$home"
+}
+
+# 以知识库属主身份运行，免得留下 root 的文件，也免得 root 跟着库里的链接走。
+as_owner() {
+  if [ "$(id -un)" = "$owner" ]; then "$@"; else runuser -u "$owner" -- "$@"; fi
+}
+
+field() { sed -n "s/^$1=//p" "$src/manifest"; }
+
+backup() {
+  [ $# -eq 2 ] || usage
+  [ -d "$1/wiki" ] || die "$1 不是知识库（没有 wiki/）。"
+  local kb dest busy links name key final
+  kb=$(realpath "$1")
+  case $kb in *$'\n'*) die "知识库路径不能含换行。" ;; esac
+  owner=$(stat -c %U "$kb")
+  [ "$(id -u)" -eq 0 ] || [ "$(id -un)" = "$owner" ] || die "请用 root 或 $owner 运行。"
+
+  mkdir -p "$2"
+  dest=$(realpath "$2")
+  case $dest/ in "$kb"/*) die "备份不能放在知识库里面。" ;; esac
+
+  if [ -z "$ignore_running" ]; then
+    busy=$(running 'web|im')
+    [ -z "$busy" ] || die "请先停掉这些服务再备份："$'\n'"$busy"
+  fi
+
+  # 指向库外的链接：归档里只有链接本身，恢复后内容就没了。
+  links=$(as_owner find "$kb" -type l -print0 | while IFS= read -r -d '' link; do
+    case $(realpath -m "$link")/ in ("$kb"/*) ;; (*) printf '%s\n' "$link" ;; esac
+  done)
+  [ -z "$links" ] || die "这些链接指向库外，备份不到它们的内容；请先换成普通目录或文件："$'\n'"$links"
+
+  # 与观澜用同一把锁，备份期间一直占着：正在入库就不备份，备份时也开始不了入库。
+  as_owner touch "$kb/.guanlan.lock"
+  exec 9<"$kb/.guanlan.lock"
+  flock -n 9 || die "知识库正在被写入（入库等），请等它结束后再备份。"
+
+  name=$(basename "$kb")
+  final=$dest/$name-$(date +%Y%m%dT%H%M%S)
+  tmp=$final.partial
+  [ ! -e "$final" ] || die "$final 已存在。"
+  mkdir "$tmp"
+  trap 'rm -rf -- "$tmp"' EXIT
+
+  # 前像目录名由库的真实路径算出，与 guanlan/preimage.py 的 jobs_home 相同。
+  key=$(printf %s "$kb" | sha256sum | cut -c1-16)
+  [ -n "$jobs_home" ] || jobs_home=$(home_of "$owner")/.guanlan/jobs
+
+  # 备份途中有文件变动时 tar 返回非零，整次备份作废。
+  as_owner tar -C "$kb" --anchored --exclude=./.env --exclude=./.guanlan.lock -czf - . >"$tmp/kb.tar.gz"
+  if [ -d "$jobs_home/$key" ]; then
+    as_owner tar -C "$jobs_home/$key" -czf - . >"$tmp/jobs.tar.gz"
+  fi
+  printf 'format=1\nkb=%s\nowner=%s\njobs_key=%s\n' "$kb" "$owner" "$key" >"$tmp/manifest"
+  (cd "$tmp" && sha256sum -- * >SHA256SUMS)
+  sync
+  mv -T "$tmp" "$final"
+  trap - EXIT
+  echo "✓ 已备份：$final"
+  echo "  不含 .env；它和 /etc/guanlan/ 里的 token 请另行保管。备份里有对话和日志，按敏感数据存放。"
+}
+
+restore() {
+  [ $# -eq 1 ] || usage
+  src=$(realpath "$1")
+  [ -f "$src/manifest" ] && [ -f "$src/SHA256SUMS" ] || die "$1 不是完整的备份目录。"
+  (cd "$src" && sha256sum --quiet -c SHA256SUMS) || die "备份已损坏，没有恢复任何内容。"
+  [ "$(field format)" = 1 ] || die "不认识的备份格式。"
+
+  local kb key jobs busy staged
+  kb=$(field kb)
+  key=$(field jobs_key)
+  [ -n "$owner_opt" ] && owner=$owner_opt || owner=$(field owner)
+  [[ $key =~ ^[0-9a-f]{16}$ ]] || die "备份的 manifest 不对。"
+  [ "$(id -u)" -eq 0 ] || [ "$(id -un)" = "$owner" ] || die "请用 root 或 $owner 运行。"
+  [ -n "$jobs_home" ] || jobs_home=$(home_of "$owner")/.guanlan/jobs
+  jobs=$jobs_home/$key
+
+  if [ -z "$ignore_running" ]; then
+    busy=$(running 'web|im|mcp|import|ingest')
+    [ -z "$busy" ] || die "请先停掉这些观澜进程再恢复："$'\n'"$busy"
+  fi
+  # 只恢复到原路径：前像按路径找，换了路径，中断的 Web 任务就不能回滚。
+  [ "$(realpath -m "$kb")" = "$kb" ] || die "$kb 在本机经过符号链接，请让它是真实路径。"
+  [ ! -e "$kb" ] || die "$kb 已存在；请先把它移到别处，本脚本不覆盖。"
+  [ ! -e "$jobs" ] || [ ! -f "$src/jobs.tar.gz" ] || die "$jobs 已存在；请先把它移到别处，本脚本不覆盖。"
+
+  mkdir -p "$(dirname "$kb")"
+  staged=$kb.restoring
+  [ ! -e "$staged" ] || die "$staged 已存在，可能是上次没恢复完留下的；确认后删掉再试。"
+  mkdir "$staged"
+  tar -C "$staged" -xzpf "$src/kb.tar.gz"
+  chown -hR "$owner:" "$staged"
+  if [ -f "$src/jobs.tar.gz" ]; then
+    as_owner mkdir -p "$jobs"
+    as_owner tar -C "$jobs" -xzpf - <"$src/jobs.tar.gz"
+  fi
+  mv -T "$staged" "$kb" # 最后才出现在原路径：看得到它就是恢复完了
+  echo "✓ 已恢复到 $kb"
+  echo "  接下来：放回 $kb/.env，运行 guanlan check 与 import --status，再启动服务。"
+}
+
+command=${1:-}
+[ $# -gt 0 ] && shift
+owner='' owner_opt='' src='' tmp='' ignore_running=''
+jobs_home=${GUANLAN_JOBS_HOME:-}
+args=()
+while [ $# -gt 0 ]; do
+  case $1 in
+    --jobs-home) [ $# -ge 2 ] || usage; jobs_home=$2; shift 2 ;;
+    --owner) [ $# -ge 2 ] || usage; owner_opt=$2; shift 2 ;;
+    --ignore-running) ignore_running=1; shift ;;
+    -*) usage ;;
+    *) args+=("$1"); shift ;;
+  esac
+done
+case $command in
+  backup | restore) "$command" ${args[@]+"${args[@]}"} ;;
+  *) usage ;;
+esac

@@ -16,6 +16,7 @@
 6. [MCP 宿主](zh/06-mcp-宿主.md) — `guanlan mcp`
 7. [多格式转换](zh/07-多格式转换.md) — `guanlan convert`
 8. [IM 宿主（微信 / 飞书）](zh/08-im-宿主.md) — `guanlan im` / `im-login` / `im-identify`
+9. [Linux 部署与备份恢复](zh/09-linux-部署.md) — systemd 常驻 MCP、停写备份、恢复与续跑
 
 ## English
 
@@ -27,3 +28,4 @@
 6. [MCP host](en/06-mcp-host.md) — `guanlan mcp`
 7. [Convert](en/07-convert.md) — `guanlan convert`
 8. [IM host (WeChat / Feishu)](en/08-im-host.md) — `guanlan im` / `im-login` / `im-identify`
+9. [Linux deployment, backup and restore](en/09-linux-deployment.md) — MCP under systemd, backup, restore and resume
