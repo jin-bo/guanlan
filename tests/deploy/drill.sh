@@ -101,6 +101,15 @@ sudo grep -q '"owner_pid": 1,' "$WEB_KB/workspace/jobs/$task.json" || fail "没�
 sudo systemd-run --quiet --unit=guanlan-leftover -p Type=exec --uid=guanlan --gid=guanlan --working-directory=$WEB_KB sleep 600
 refuses "Agent 的子进程还在时备份" "可能是残留的 Agent" script backup $WEB_KB $BACKUPS
 sudo systemctl stop guanlan-leftover
+# 子进程换了工作目录：靠它继承的锁令牌认出来
+token=$(sudo cat $WEB_KB/.guanlan.lock | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')
+sudo systemd-run --quiet --unit=guanlan-moved -p Type=exec --uid=guanlan --gid=guanlan --working-directory=/ \
+  --setenv=GUANLAN_KB_LOCK_TOKEN="$token" sleep 600
+refuses "Agent 的子进程换了目录时备份" "可能是残留的 Agent" script backup $WEB_KB $BACKUPS
+sudo systemctl stop guanlan-moved
+# root 跑过观澜会留下属主只读的锁文件，不该挡住备份
+sudo chown root:root $WEB_KB/.guanlan.lock
+sudo chmod 644 $WEB_KB/.guanlan.lock
 script backup $WEB_KB $BACKUPS
 
 step "导入中途强杀"
@@ -146,6 +155,11 @@ sudo cp -r "$backup" $BACKUPS/bad
 echo x | sudo tee -a $BACKUPS/bad/kb.tar.gz >/dev/null
 refuses "备份损坏" "备份已损坏" script restore $BACKUPS/bad
 sudo test ! -e $KB || fail "损坏的备份留下了内容"
+# 这份备份里没有前像，也不能让旧前像混进恢复出来的库
+old_jobs=$HOME_DIR/.guanlan/jobs/$(printf %s $KB | sha256sum | cut -c1-16)
+as mkdir "$old_jobs"
+refuses "备份无前像、旧前像还在时恢复" "本脚本不覆盖" script restore "$backup"
+as rmdir "$old_jobs"
 script restore "$backup"
 refuses "旧前像还在时恢复" "本脚本不覆盖" script restore "$web_backup"
 sudo test ! -e $WEB_KB || fail "拒绝恢复却留下了内容"
