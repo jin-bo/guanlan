@@ -296,3 +296,32 @@ def test_cli_ctrl_c_during_prepare_cancels(kb: Path, tmp_path: Path, monkeypatch
     assert active_task(kb) is None
     with acquire(kb, "test"):  # 锁已释放
         pass
+
+
+def test_long_input_reaches_slow_starting_child():
+    """输入超过管道容量、子进程过了一个轮询周期才开始读：剩余部分照常送达，不会双方互等。"""
+    text = "字" * 100_000
+    code = "import sys, time; time.sleep(0.6); print(len(sys.stdin.buffer.read()))"
+    with stopscope.time_limit(20):
+        res = _run_in_new_session(
+            [sys.executable, "-c", code],
+            input=text,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            start_new_session=True,
+        )
+    assert res.stdout.strip() == str(len(text.encode()))
+
+
+def test_child_exiting_without_reading_long_input():
+    """子进程不读输入就退出：照常返回它的退出码，不报管道错误。"""
+    with stopscope.time_limit(20):
+        res = _run_in_new_session(
+            [sys.executable, "-c", "raise SystemExit(3)"],
+            input="x" * 300_000,
+            capture_output=True,
+            text=True,
+            start_new_session=True,
+        )
+    assert res.returncode == 3

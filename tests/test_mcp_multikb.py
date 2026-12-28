@@ -273,6 +273,8 @@ def test_cross_ask_times_out_one_kb_with_real_subprocess(kbs, tmp_path, monkeypa
         encoding="utf-8",
     )
     fake.chmod(0o755)
+    # 先空跑一次：macOS 会拖住新脚本的首次运行，偶尔超过下面的 2 秒，正常的库也跟着超时
+    subprocess.run([str(fake)], input="", capture_output=True, text=True, check=True)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setattr("guanlan.skill.ensure_skill_available", lambda *_a, **_k: None)
     monkeypatch.setattr(crossask, "ASK_TIMEOUT_S", 2.0)
