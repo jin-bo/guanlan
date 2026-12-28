@@ -565,3 +565,26 @@ def test_wrapped_table_stays_in_one_part():
     parts = split_document(r.body, sample="t")
     assert len(parts) > 1 and all(p.chars <= PART_MAX for p in parts)
     assert all(p.body.count("<table>") == p.body.count("</table>") for p in parts)
+
+
+def test_wrapped_table_over_part_max_splits_between_rows():
+    """超过一份上限的表断开后仍要能在表行之间切，不能把表前的标题单独切成一份。"""
+    from guanlan.splitdoc import PART_MAX, split_document
+
+    r = normalize(f"# 标题\n\n表1 参数\n\n<table>{_rows(3500)}</table>\n\n后文。\n", title_hint="t")
+    parts = split_document(r.body, sample="t")
+    assert "".join(p.body for p in parts) == r.body
+    assert len(parts) > 1 and all(p.chars <= PART_MAX for p in parts)
+    assert parts[0].chars > PART_MAX // 2 and all(p.body.startswith("<tr>") for p in parts[1:])
+
+
+def test_renormalizing_wrapped_tables_keeps_repeated_rows():
+    """整理过的稿子再次导入：每页相同的续表表头、合计行落在页首尾窗口里，不能当页眉页脚删。"""
+    head, foot = "<tr><td>项目</td><td>名称</td></tr>", "<tr><td>合计</td><td>同上</td></tr>"
+    pages = "\n\n".join(
+        f"<!-- page {p} of 6 -->\n\n<table>{head}{_rows(80, p * 100)}{foot}</table>" for p in range(1, 7)
+    )
+    first = normalize(f"# 标题\n\n{pages}\n", title_hint="t")
+    assert first.summary["table_lines_wrapped"] == 6
+    again = normalize(first.text, title_hint="t")
+    assert again.body == first.body and again.summary["headers_removed"] == 0

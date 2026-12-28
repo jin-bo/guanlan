@@ -135,7 +135,7 @@ wrapper 确定性生成最小模板（`AGENTAO.md`、`SCHEMA.md`、`raw/`、含 
 | 想做的事 | 用法 |
 |---|---|
 | 定位 index 分区、页内标题、overview 段落 | `search_file_content`：`directory` 填文件所在目录，`file_pattern` 填文件名，pattern 如 `^## ` 并设 `regex: true`（默认按字面匹配），结果带行号；再用 `read_file` 的 `offset`/`limit` 读那一段 |
-| 读全超长行（`read_file` 行尾显示 `[+N chars]`） | `search_file_content`：`directory`、`file_pattern` 指到该文件，`pattern` 填该行里一段独有文字，返回整行。`[+N chars]` 只是工具的显示上限，资料没有缺损：不要写成「原文被截断」「不可读」，没读全就不要写数量、范围或「未列出」这类结论 |
+| 读全超长行（`read_file` 行尾显示 `[+N chars]`） | `search_file_content`：`directory`、`file_pattern` 指到该文件，`pattern` 填该行里一段独有文字，返回整行（约 4 万字以上的行，搜索结果也会省略中段）。`[+N chars]` 只是工具的显示上限，资料没有缺损：不要写成「原文被截断」「不可读」，没读全就不要写数量、范围或「未列出」这类结论 |
 | 查文件行数 | `read_file` 结果第一行写有总行数 |
 | 在 `wiki/log.md` 末尾追加一条 | `write_file`，`append: true`，内容以空行开头。不必先读 log 末尾 |
 | 停下来想一想、整理计划 | 直接写出思考，不要发 `true`、`echo` 之类的空操作调用 |

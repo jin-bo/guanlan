@@ -97,6 +97,12 @@ _TABLE_ROW_GAP_RE = re.compile(
     r"(</tr\s*>(?:\s*</?(?:table|thead|tbody|tfoot)\b[^<>]*>)*[ \t]*)(?=<tr\b)", re.IGNORECASE
 )
 
+# 多行表格里的一行（不含整张表写在一行的 `<table>…</table>`）：续表的表头、合计行每页相同，不能当页眉页脚删，
+# 否则丢表行、丢 `<table>` / `</table>`。整理过的稿子（表已断开）再次导入时就是这种形态
+_TABLE_FRAGMENT_RE = re.compile(
+    r"^\s*(?!<table\b.*</table\s*>\s*$)</?(?:table|thead|tbody|tfoot|tr)\b", re.IGNORECASE
+)
+
 # 罗马页码只认 i/v/x 组成、≤ xxxix 的形态（前言页码的实际范围）：c/d/l/m 会把试卷的选项行「C」「D」、
 # 单词「Mix」误当页码；单个大写字母（I/V/X）同样常是选项或编号，只认小写的单字母。
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
@@ -616,7 +622,7 @@ def _detect_noise(
     for p in content_pages:
         seen: set[tuple[str, str]] = set()
         for i, pos in _edge_hits(p, skip):
-            if i in delete or kinds[i] not in ("text", "heading"):
+            if i in delete or kinds[i] not in ("text", "heading") or _TABLE_FRAGMENT_RE.match(lines[i]):
                 continue
             raw = lines[i].strip()
             stripped = _strip_same_line_page_no(raw, p.number) if kinds[i] == "text" else None
