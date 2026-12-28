@@ -43,6 +43,7 @@ _BILATERAL = re.compile(r"[）)]\s*↔\s*")
 _LINK = re.compile(r"\[\[([^\]|#]+?)\\?(?:#[^\]|]*?)?(?:\\?\|[^\]]*)?\]\]")
 _SKIP_PAGES = frozenset({"index.md", "log.md"})
 TOP_UNRECOGNIZED_PAGES = 10
+_REASON_TYPE_MAX = 20  # 错误说明里引述「自造类型」的最大字数（可能是整段备注）
 
 
 @dataclass
@@ -173,6 +174,25 @@ def scan(root: Path) -> ConflictReport:
         if seen_section:
             rep.pages_with_section += 1
     return rep
+
+
+def malformed_reason(text: str) -> str:
+    """不合格式的条目（`parse_entry` 返回 None）错在哪、怎么改：按 ASD-STE100 写成短句，给人和自愈轮的 Agent 看。
+
+    只由条目文本决定（写门禁拿它比基线）。与 `parse_entry` 用同一个 `_TAIL`，不另立格式。"""
+    m = _TAIL.search(text)
+    if not m:
+        if re.search(r"\b(?:open|resolved)\b", text):
+            return "状态的位置或写法不对。把状态写成 `— open · ` 或 `— resolved · `，不加括号或其他文字。"
+        return "没有状态。在末尾加 `— open · 待核 · <缺什么>`。如果这条是正文，把它移到所属的节。"
+    first = re.split(r"\s*·\s*", (m.group(2) or "").strip(), maxsplit=1)[0].strip("`")
+    if not first:
+        return f"状态后没有类型。写成 `— {m.group(1)} · 待核 · <备注>`。"
+    bare = first.rstrip("。.，,；;：:")
+    if bare in TYPES:
+        return f"类型「{bare}」后面有多余的标点。删除这个标点。"
+    shown = first if len(first) <= _REASON_TYPE_MAX else first[: _REASON_TYPE_MAX - 1] + "…"
+    return f"「{shown}」不是类型。类型只有 {'、'.join(TYPES)}。先写类型，再把「{shown}」写进备注。"
 
 
 def malformed_entries(text: str) -> list[tuple[int, str]]:

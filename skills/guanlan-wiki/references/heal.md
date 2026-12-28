@@ -67,6 +67,8 @@ Do these steps for each target, in this order.
    Wrong: `原文区分："甲由客户撰写，乙由开发者撰写"（[[某标准]]:46）。`
 
    For the other quote rules, read conventions §直接引语.
+
+   If you write an entry in `## ⚠️ 资料冲突与待核`, use the exact format in conventions §冲突与待核标记. Each entry must have a status and a type. Do not make a new type.
 6. **Add the page to the index.** Add one line to the section of `wiki/index.md` that matches `<dir>`.
    - For a new page, write: `- [<title>](<dir>/<stem>.md) — <one sentence>`.
    - For B and C, put the alias at the end of the line, for example `…（别名：大模型/LLM）`. The duplicate check, the 2-gram search, and `health` use this line to find the alias.

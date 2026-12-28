@@ -21,7 +21,7 @@ from collections import defaultdict
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from .conflicts import malformed_entries
+from .conflicts import malformed_entries, malformed_reason
 from .errors import EXIT_CHECK_FAILED, EXIT_OK, GuanlanError
 from .pages import (
     VALID_TYPES,
@@ -89,8 +89,7 @@ def conflict_warnings(page: str, text: str) -> list[Violation]:
             Violation(
                 page,
                 CONFLICT_MALFORMED,
-                f"第 {line} 行：冲突条目不合约定格式（须以 `— open|resolved · 类型 · 备注` 结尾，"
-                f"类型为 时序变化/数据冲突/解释分歧/待核），guanlan conflicts 读不到：{snippet}",
+                f"第 {line} 行：冲突条目格式不对，guanlan conflicts 读不到。{malformed_reason(entry)}条目：{snippet}",
             )
         )
     return out
