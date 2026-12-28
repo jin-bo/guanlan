@@ -50,6 +50,40 @@ guanlan -C my-wiki mcp --transport http \
 - **无状态**:HTTP 走 stateless 模式(无 `Mcp-Session-Id`、无事件重放)。
 - **TLS 外置**:本体只出明文 HTTP;跨机加密请前置反代(caddy/nginx)或 SSH 隧道终止 TLS,转发到 `127.0.0.1:8766`。
 
+### 探活与日志
+
+`GET /healthz` 供 systemd 定时检查、负载均衡等使用,**免 token**:
+
+| 情况 | 响应 |
+|---|---|
+| 全部库可读 | `200 ok` |
+| 任一库读不到,或 5 秒内没查完 | `503 unavailable` |
+| `Host` / `Origin` 不在白名单 | `421` / `403`,与 `/mcp` 相同 |
+
+- 这是**就绪检查**,不是存活检查:多库中坏一个,整个服务就报 503,其他库其实仍能查。别据此自动重启,重启修不好读不到的目录。
+- 响应不写是哪个库,原因看日志。只有 `GET /healthz` 免 token,其他请求照旧要。
+- 它只看目录读不读得到,不检查模型能不能用。
+
+HTTP 服务的日志在 **stderr**,每条一行(systemd 下用 `journalctl -u <服务名>` 看):
+
+```
+2026-12-28 10:00:00 INFO MCP 服务已启动 http://127.0.0.1:8766/mcp 知识库 2 个
+2026-12-28 10:03:12 WARNING 单库失败 tool=search kb=标准 kind=kb_unavailable ms=1
+2026-12-28 10:05:40 WARNING 工具失败 tool=ask kb=制度 kind=agent_failed detail=runtime_error ms=8123
+```
+
+| `kind` | 含义 |
+|---|---|
+| `bad_request` | 调用方给错参数、库标识或页名(INFO 级,其余都是 WARNING) |
+| `kb_unavailable` | 库目录读不到 |
+| `agent_failed` | `ask` 没答成;`detail=agentao_not_found` 表示服务的 `PATH` 里没有 `agentao` |
+| `timeout` | 跨库 `ask` 里这个库超过时限 |
+| `merge_failed` | 跨库 `ask` 汇总失败,已改为按库分列 |
+| `all_failed` | 选中的库全部失败(各库另有一行「单库失败」) |
+| `internal` | 没料到的异常,`detail` 是异常类名 |
+
+部分库失败时调用本身算成功,日志里仍有「单库失败」。日志**不记**问题、错误原文和 token。`ask` 的细节在 `<库>/agentao.log`(库只读时在 `~/.agentao/agentao.log`),那里有完整问答,要控制访问权限。
+
 ## 一个服务挂多个库
 
 用可重复的 `--kb 标识=目录` 代替 `-C`(两者不能同用),stdio 与 HTTP 都支持:

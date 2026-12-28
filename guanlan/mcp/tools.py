@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import functools
 import os
+import shutil
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -50,6 +52,7 @@ from ..pages import (
 from ..query import build_query_prompt
 from ..runtime import AgentRunner, run_agent_task
 from ..search import CorpusCache, search_result_dict
+from .oplog import ToolFault, log_error
 
 __all__ = [
     "KbsEnvelope",
@@ -63,6 +66,7 @@ __all__ = [
     "guard",
     "fan_out",
     "dir_label",
+    "unreadable_kbs",
     "pick_kb",
     "tool_list_kbs",
     "tool_search",
@@ -98,7 +102,7 @@ def guard(name: str) -> Callable[[_F], _F]:
             except ToolError:
                 raise  # 已是受控错误，原样上抛（避免二次包裹）。
             except Exception as exc:  # noqa: BLE001 — 总壳刻意吞一切，转 in-band
-                raise ToolError(f"{name} 失败：{exc}") from exc
+                raise ToolFault(f"{name} 失败：{exc}", "internal", type(exc).__name__) from exc
 
         return wrapper  # type: ignore[return-value]
 
@@ -230,7 +234,7 @@ _SEARCH_WORKERS = 8
 def _known_kb(kbs: dict[str, Path], kb_id: str) -> Path:
     root = kbs.get(kb_id)
     if root is None:
-        raise ToolError(f"没有这个知识库：{kb_id}。可选：{'、'.join(kbs)}。")
+        raise ToolFault(f"没有这个知识库：{kb_id}。可选：{'、'.join(kbs)}。", "bad_request")
     return root
 
 
@@ -244,17 +248,31 @@ def _live_kb(kb_id: str, root: Path) -> Path:
         with os.scandir(root / "wiki"):
             pass
     except (FileNotFoundError, NotADirectoryError):
-        raise ToolError(f"知识库 {kb_id} 当前读不到（缺 wiki/ 目录）。") from None
+        raise ToolFault(f"知识库 {kb_id} 当前读不到（缺 wiki/ 目录）。", "kb_unavailable") from None
     except OSError as exc:
-        raise ToolError(f"知识库 {kb_id} 当前读不到（{exc.strerror or exc}）。") from exc
+        raise ToolFault(
+            f"知识库 {kb_id} 当前读不到（{exc.strerror or exc}）。", "kb_unavailable", type(exc).__name__
+        ) from exc
     return root
+
+
+def unreadable_kbs(kbs: dict[str, Path], checking: Callable[[str], None]) -> list[str]:
+    """当前读不到的库（探活用，#300）；判据与工具选库时相同。查每个库之前先调 `checking(kb_id)`。"""
+    bad = []
+    for kb_id, root in kbs.items():
+        checking(kb_id)
+        try:
+            _live_kb(kb_id, root)
+        except ToolError:
+            bad.append(kb_id)
+    return bad
 
 
 def pick_kb(kbs: dict[str, Path], kb_id: str) -> Path:
     """单库工具选库：只挂一个库时可省略 `kb_id`；多库时省略即报错并列出可选项，不猜。"""
     if not kb_id:
         if len(kbs) > 1:
-            raise ToolError(f"本服务挂了多个知识库，请指定要用哪个。可选：{'、'.join(kbs)}。")
+            raise ToolFault(f"本服务挂了多个知识库，请指定要用哪个。可选：{'、'.join(kbs)}。", "bad_request")
         kb_id = next(iter(kbs))
     return _live_kb(kb_id, _known_kb(kbs, kb_id))
 
@@ -269,18 +287,23 @@ def tool_list_kbs(*, kbs: dict[str, Path]) -> KbsEnvelope:
 
 
 def fan_out(
-    kbs: dict[str, Path], kb_ids: list[str], fn: Callable[[Path], _R], *, workers: int
+    kbs: dict[str, Path], kb_ids: list[str], fn: Callable[[Path], _R], *, tool: str, workers: int
 ) -> tuple[dict[str, _R], list[_KbFailure]]:
     """在选定的各库上并行跑 `fn(库根)`，返回（按所选顺序的各库结果, 失败的库）。
 
     一个库失败只进失败清单，全部失败才报错。写错库名是调用方的错，一个都不跑、整次报错。
+
+    部分失败时整次调用仍算成功，外层看不到，故每个失败的库在这里各记一行日志（#300）；只选了一个库时外层会记。
     """
     roots = [_known_kb(kbs, kb_id) for kb_id in kb_ids]
 
     def one(kb_id: str, root: Path) -> _R | ToolError:
+        started = time.monotonic()
         try:
             return fn(_live_kb(kb_id, root))
         except ToolError as exc:
+            if len(kb_ids) > 1:
+                log_error("单库失败", tool, [kb_id], exc, started)
             return exc
 
     with ThreadPoolExecutor(max_workers=min(len(kb_ids), workers)) as pool:
@@ -290,7 +313,9 @@ def fan_out(
     ]
     found = {k: r for k, r in outcomes.items() if not isinstance(r, ToolError)}
     if not found:
-        raise ToolError("；".join(f"{f['kb_id']}：{f['error']}" for f in failed))
+        message = "；".join(f"{f['kb_id']}：{f['error']}" for f in failed)
+        only = next(iter(outcomes.values())) if len(outcomes) == 1 else None
+        raise ToolFault(message, getattr(only, "kind", "all_failed"), getattr(only, "detail", None))
     return found, failed
 
 
@@ -312,6 +337,7 @@ def tool_search_kbs(
         kbs,
         chosen,
         lambda root: tool_search(query, limit, search_cache=search_cache, wiki=root / "wiki"),
+        tool="search",
         workers=_SEARCH_WORKERS,
     )
     return {
@@ -373,9 +399,9 @@ def _safe_wiki_file(root: Path, rel: str) -> Path:
     try:
         candidate.relative_to(wiki)
     except ValueError:
-        raise ToolError(f"路径越界（须在 wiki/ 内）：{rel}") from None
+        raise ToolFault(f"路径越界（须在 wiki/ 内）：{rel}", "bad_request") from None
     if not candidate.is_file():
-        raise ToolError(f"页面不存在：{rel}")
+        raise ToolFault(f"页面不存在：{rel}", "bad_request")
     return candidate
 
 
@@ -395,10 +421,10 @@ def _resolve_page_name(root: Path, name: object) -> str:
     valid = validate_page_arg(stripped)
     if valid is None:
         # 不回显原值：可能超长或带控制字符（正是被拒的原因）。
-        raise ToolError("页名不合法：须非空、不超过 200 字符、不含控制字符。")
+        raise ToolFault("页名不合法：须非空、不超过 200 字符、不含控制字符。", "bad_request")
     rel = resolve_owner(valid, link_resolution_index(root / "wiki"))
     if rel is None:
-        raise ToolError(f"未找到页面：{valid}（已按页名 / 别名 / 变体解析）；可先用 search 检索。")
+        raise ToolFault(f"未找到页面：{valid}（已按页名 / 别名 / 变体解析）；可先用 search 检索。", "bad_request")
     return rel
 
 
@@ -428,7 +454,7 @@ def tool_read_page(
     `with_citations` 默认关：有的页带几百条来源，总是附上会让模型客户端多读几倍于正文的内容（P4.39 D4）。
     """
     if (path is None) == (name is None):
-        raise ToolError("read_page 须恰好提供 path 或 name 之一。")
+        raise ToolFault("read_page 须恰好提供 path 或 name 之一。", "bad_request")
     rel = path if path is not None else _resolve_page_name(root, name)
     page_file = _safe_wiki_file(root, rel)  # 按名命中的 owner 也过这一道：读页只有一个出口
     meta, body = load_page(page_file)
@@ -535,7 +561,7 @@ def ask_answer(
     （app.py `RawBody`/backfill）——否则把空问题灌进查询提示白白拉起一次昂贵的 agentao 子进程。
     """
     if not isinstance(question, str) or not question.strip():
-        raise ToolError("question 不能为空（含纯空白）。")
+        raise ToolFault("question 不能为空（含纯空白）。", "bad_request")
     run_result = run_agent_task(
         build_query_prompt(root, question, search_cache=search_cache),
         working_directory=root,
@@ -544,5 +570,8 @@ def ask_answer(
         runner=runner,
     )
     if not run_result.ok:
-        raise ToolError(run_result.final_text or "Agentao 运行失败。")
+        detail = run_result.error_type
+        if runner is None and shutil.which("agentao") is None:
+            detail = "agentao_not_found"  # 服务单元没把虚拟环境的 bin 放进 PATH 时最常见，单独分出来
+        raise ToolFault(run_result.final_text or "Agentao 运行失败。", "agent_failed", detail)
     return run_result.final_text
