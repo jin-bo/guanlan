@@ -2,7 +2,7 @@
 
 在 Windows 上用原生 PowerShell 和 [uv](https://docs.astral.sh/uv/) 安装观澜,不需要 WSL、Docker 或虚拟机。本页只讲 Windows 上不一样的地方,命令本身的用法见其他各篇。
 
-> 适用于 64 位 Windows 10(建议 22H2)和 Windows 11,Windows PowerShell 5.1 或 PowerShell 7 均可。观澜的完整测试在 Linux 上运行,Windows 上只自动测试了中文编码相关的部分;遇到问题请[提 issue](https://github.com/jin-bo/guanlan/issues)。
+> 适用于 64 位 Windows 10(建议 22H2)和 Windows 11,Windows PowerShell 5.1 或 PowerShell 7 均可。本页的主要步骤(安装、建库、入库、提问、打包解压、启动 Web)在 Windows Server 上自动演练;完整测试只在 Linux 上运行。遇到问题请[提 issue](https://github.com/jin-bo/guanlan/issues)。
 
 ## 最短路径
 

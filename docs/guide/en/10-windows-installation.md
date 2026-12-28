@@ -2,7 +2,7 @@
 
 Install GuānLán on Windows with native PowerShell and [uv](https://docs.astral.sh/uv/). You don't need WSL, Docker or a virtual machine. This page covers only what differs on Windows; the other pages explain the commands themselves.
 
-> For 64-bit Windows 10 (22H2 recommended) and Windows 11, with Windows PowerShell 5.1 or PowerShell 7. GuānLán's full test suite runs on Linux; on Windows only the text-encoding parts are tested automatically. If something breaks, please [open an issue](https://github.com/jin-bo/guanlan/issues).
+> For 64-bit Windows 10 (22H2 recommended) and Windows 11, with Windows PowerShell 5.1 or PowerShell 7. The main steps here (install, create a KB, ingest, ask, pack and extract, start the Web host) are tested automatically on Windows Server; the full test suite runs only on Linux. If something breaks, please [open an issue](https://github.com/jin-bo/guanlan/issues).
 
 ## Shortest path
 
