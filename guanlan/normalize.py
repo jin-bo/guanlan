@@ -89,6 +89,20 @@ _HTML_TAG_RE = re.compile(r"^\s*</?[A-Za-z][^>]*>\s*$")
 _URL_TAIL_RE = re.compile(r"(?:https?|ftp)://\S+$")
 _HTML_BLOCK_START_RE = re.compile(r"^\s*</?(?:table|thead|tbody|tr|td|th|div|ul|ol|li|dl|figure|details)\b", re.IGNORECASE)
 
+# 转换器常把整张表压成一行，可达数万字。agentao `read_file` 每行只回前 2,000 字（同 `catalog.READ_FILE_MAX_LINE_CHARS`），
+# 出处行号也只能指到整张表；超过这个长度的才断开
+TABLE_WRAP_MIN_CHARS = 2000
+# 一行 `</tr>`（及其后收尾、新开的表格标签）与下一个 `<tr` 之间：只在这里加换行，单元格内容一个字不动
+_TABLE_ROW_GAP_RE = re.compile(
+    r"(</tr\s*>(?:\s*</?(?:table|thead|tbody|tfoot)\b[^<>]*>)*[ \t]*)(?=<tr\b)", re.IGNORECASE
+)
+
+# 多行表格里的一行（不含整张表写在一行的 `<table>…</table>`）：续表的表头、合计行每页相同，不能当页眉页脚删，
+# 否则丢表行、丢 `<table>` / `</table>`。整理过的稿子（表已断开）再次导入时就是这种形态
+_TABLE_FRAGMENT_RE = re.compile(
+    r"^\s*(?!<table\b.*</table\s*>\s*$)</?(?:table|thead|tbody|tfoot|tr)\b", re.IGNORECASE
+)
+
 # 罗马页码只认 i/v/x 组成、≤ xxxix 的形态（前言页码的实际范围）：c/d/l/m 会把试卷的选项行「C」「D」、
 # 单词「Mix」误当页码；单个大写字母（I/V/X）同样常是选项或编号，只认小写的单字母。
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
@@ -165,7 +179,7 @@ _DATE_RE = re.compile(
 class Op:
     """一条整理操作（进作业输出 / 任务日志，供事后核对）。"""
 
-    kind: str  # page_number | line_number | footnote | header | watermark | watermark_suspect | heading_kept | header_date_kept | join | control
+    kind: str  # page_number | line_number | footnote | header | watermark | watermark_suspect | heading_kept | header_date_kept | join | control | table_wrap
     page: int | None
     text: str
     rule: str = ""
@@ -183,6 +197,7 @@ class Op:
             "header_date_kept": "保留首个带日期的页眉/页脚",
             "join": "跨页接句",
             "control": "清除控制字符",
+            "table_wrap": "超长表格行按行断开",
             "toc": "按目录定标题层级",
             "toc_skipped": "未按目录改层级",
             "toc_review": "目录审校",
@@ -607,7 +622,7 @@ def _detect_noise(
     for p in content_pages:
         seen: set[tuple[str, str]] = set()
         for i, pos in _edge_hits(p, skip):
-            if i in delete or kinds[i] not in ("text", "heading"):
+            if i in delete or kinds[i] not in ("text", "heading") or _TABLE_FRAGMENT_RE.match(lines[i]):
                 continue
             raw = lines[i].strip()
             stripped = _strip_same_line_page_no(raw, p.number) if kinds[i] == "text" else None
@@ -915,6 +930,25 @@ def _join_sentences(
 # ── 入口 ─────────────────────────────────────────────────────────────────────
 
 
+def _wrap_table_rows(lines: list[str]) -> tuple[list[str], int]:
+    """超过 `TABLE_WRAP_MIN_CHARS` 的 HTML 表格行在表行之间换行；返回（新行，断开了几行）。
+
+    只加换行：去掉这些换行就是原文。代码块、管道表、引用块里换行会改变结构，不碰；列表项里新开的表同理
+    （单元格内自带换行时，表格中段的行也会长得像列表项，如「2005）</td>…」，那种照断）。
+    """
+    out: list[str] = []
+    n = 0
+    for line, kind in zip(lines, _classify(lines)):
+        if len(line) > TABLE_WRAP_MIN_CHARS and kind not in ("fence", "table", "quote", "heading"):
+            m = _TABLE_ROW_GAP_RE.search(line)
+            if m and not (kind == "list" and "<table" in line[: m.start()].lower()):
+                out.extend(_TABLE_ROW_GAP_RE.sub(r"\1\n", line).split("\n"))
+                n += 1
+                continue
+        out.append(line)
+    return out, n
+
+
 def _first_h1(body: str) -> str | None:
     in_fence = False
     fence_mark = ""
@@ -965,7 +999,7 @@ def normalize(
     source_sha256: str | None = None,
     toc_reviewer: TocReviewer | None = None,
 ) -> NormalizeResult:
-    """规范化整理（§3）。顺序固定：分页 → 去噪 → 跨页接句 → 统计正文、写元数据。
+    """规范化整理（§3）。顺序固定：分页 → 去噪 → 跨页接句 → 超长表格行断开 → 统计正文、写元数据。
 
     `provenance`：紧跟 `origin` 写入的出处键（网址导入的 `origin_url` / `fetched`，P4.31 §5）；值为空的键不写。
     给出的键以它为准：原文 frontmatter 里的同名键（下载来的 Markdown 自带的）不再保留，免得冒充出处。
@@ -1053,6 +1087,10 @@ def normalize(
         lines, n_empty_pages = drop_empty_pages(lines)
         if n_empty_pages:
             ops.append(Op("std_empty_page", None, f"{n_empty_pages} 页"))
+    # 最后一步：前面的去噪、接句都把一张表当一行看，提前断开会让表行落进页首尾窗口
+    lines, n_wrapped = _wrap_table_rows(lines)
+    if n_wrapped:
+        ops.append(Op("table_wrap", None, f"{n_wrapped} 处"))
     new_body = "\n".join(lines)
 
     title = h1 or str(old_meta.get("title") or "").strip() or title_hint
@@ -1078,6 +1116,8 @@ def normalize(
         summary["ocr_lines_removed"] = n_ocr
     if n_footnotes:
         summary["footnotes_flattened"] = n_footnotes
+    if n_wrapped:
+        summary["table_lines_wrapped"] = n_wrapped
     if toc.entries:
         summary["toc_entries"] = toc.entries
         summary["toc_matched"] = toc.matched

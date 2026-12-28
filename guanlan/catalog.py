@@ -299,7 +299,9 @@ def overview_outline(path: Path) -> str | None:
 
 # ---- 资料结构（ingest 的 raw 原文规模 + 标题行号） ----
 # agentao `read_file` 的两道硬限（agentao/tools/file_ops.py：MAX_LINES_DEFAULT / MAX_LINE_LENGTH）：
-# 不带 limit 只回前 2000 行；单行（去行尾后）超过 2000 字只回前 2000 字——按行号分段读也读不到被截的部分。
+# 不带 limit 只回前 2000 行；单行（去行尾后）超过 2000 字只回前 2000 字——按行号分段读也读不到被截的部分，
+# 但 `search_file_content` 返回整行（契约测试钉住，见 tests/test_agentao_contract.py）；结果超过 `LONG_RAW_CHARS` 时
+# 仍会被落盘线省掉中段，落盘的副本里还是同一条超长行，`read_file` 也读不全。
 READ_FILE_MAX_LINES = 2000
 READ_FILE_MAX_LINE_CHARS = 2000
 # 「长资料」口径：超过任一项即算。字数阈值 = agentao 单个工具结果的落盘线（超出只留首 8k + 尾 32k）。
@@ -309,6 +311,8 @@ LONG_RAW_CHARS = 40_000
 # 至多让模型多读几行——前提是明说省略了多少，不让它误以为目录是全集。
 RAW_OUTLINE_BUDGET_CHARS = 6_000
 _LONG_LINES_LISTED = 20
+# 搜索结果 = 表头 + `路径:行号:` + 整行，留出这部分余量再与落盘线比
+_SEARCH_RESULT_MARGIN = 500
 
 
 @dataclass(frozen=True)
@@ -372,8 +376,14 @@ def raw_outline(path: Path, *, budget: int | None = None) -> RawOutline | None:
         more = f" 等 {len(long_lines)} 处" if len(long_lines) > _LONG_LINES_LISTED else ""
         out.append(
             f"超过 {READ_FILE_MAX_LINE_CHARS:,} 字的行 {len(long_lines)} 处（`read_file` 只回这些行的前 "
-            f"{READ_FILE_MAX_LINE_CHARS:,} 字，其余部分读不到）：{shown}{more}"
+            f"{READ_FILE_MAX_LINE_CHARS:,} 字，**原文是完整的**；要读全行，用 `search_file_content` 搜该行里一段独有文字）："
+            f"{shown}{more}"
         )
+        if any(n > LONG_RAW_CHARS - _SEARCH_RESULT_MARGIN for _, n in long_lines):
+            out.append(
+                f"其中接近或超过 {LONG_RAW_CHARS:,} 字的行，搜索结果也只显示首尾、省略中段（同样是工具的显示上限，不是资料缺损）："
+                "只依据看到的部分写，不对省略部分下结论"
+            )
     listed: list[str] = []
     if headings:
         listed, note = _fit_headings(headings, RAW_OUTLINE_BUDGET_CHARS if budget is None else budget)

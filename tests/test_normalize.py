@@ -516,3 +516,75 @@ def test_join_skips_page_end_footnotes():
     body = _body(normalize(text, title_hint="x").text)
     assert "页末的斗争。" in body and "> ① 这是一条脚注。" in body
     assert "\n争。" not in body
+
+
+# ── 超长表格行断开 ────────────────────────────────────────────────────────────
+
+
+def _rows(n: int, start: int = 0) -> str:
+    return "".join(f"<tr><td>{i}</td><td>第{i}项的名称与参数</td></tr>" for i in range(start, start + n))
+
+
+def test_long_table_line_wrapped_between_rows_only():
+    table = f"<table><tbody>{_rows(80)}</tbody></table><table><tr><td>续表</td></tr>{_rows(3, 80)}</table>"
+    r = normalize(f"# 标题\n\n前文。\n\n{table}\n\n后文。\n", title_hint="t")
+    body = _body(r.text)
+    assert table in body.replace("</tr>\n<tr", "</tr><tr").replace("<table>\n<tr", "<table><tr")  # 只多了换行
+    rows = [ln for ln in body.split("\n") if "<td>" in ln]
+    assert len(rows) == 84 and all(ln.count("<tr>") == 1 for ln in rows)
+    assert r.summary["table_lines_wrapped"] == 1
+    assert r.chars == count_chars(f"# 标题\n前文。\n{table}\n后文。")
+    again = normalize(r.text, title_hint="t")
+    assert again.body == r.body and "table_lines_wrapped" not in again.summary
+
+
+def test_table_wrap_leaves_other_lines_alone():
+    short = f"<table>{_rows(3)}</table>"
+    long = f"<table>{_rows(80)}</table>"
+    keep = [short, f"```html\n{long}\n```", f"| 甲 | {long} |", f"> {long}", f"- {long}", "GATC" * 700]
+    r = normalize("# 标题\n\n" + "\n\n".join(keep) + "\n", title_hint="t")
+    for block in keep:
+        assert block in r.body
+    assert "table_lines_wrapped" not in r.summary
+
+
+def test_table_wrap_handles_line_starting_inside_a_cell():
+    """单元格自带换行时，表格后半截的行以单元格文字开头，还可能长得像列表项。"""
+    r = normalize(f"# 标题\n\n<table><tr><td>甲\n1) 乙</td></tr>{_rows(80)}</table>\n", title_hint="t")
+    assert r.summary["table_lines_wrapped"] == 1
+    assert max(map(len, r.body.split("\n"))) < 200
+
+
+def test_wrapped_table_stays_in_one_part():
+    from guanlan.splitdoc import PART_MAX, split_document
+
+    para = "这是一段用来占篇幅的正文。" * 100
+    text = "# 标题\n\n" + "\n\n".join([para] * 25 + [f"<table>{_rows(400)}</table>"] + [para] * 25)
+    r = normalize(text, title_hint="t")
+    assert r.summary["table_lines_wrapped"] == 1
+    parts = split_document(r.body, sample="t")
+    assert len(parts) > 1 and all(p.chars <= PART_MAX for p in parts)
+    assert all(p.body.count("<table>") == p.body.count("</table>") for p in parts)
+
+
+def test_wrapped_table_over_part_max_splits_between_rows():
+    """超过一份上限的表断开后仍要能在表行之间切，不能把表前的标题单独切成一份。"""
+    from guanlan.splitdoc import PART_MAX, split_document
+
+    r = normalize(f"# 标题\n\n表1 参数\n\n<table>{_rows(3500)}</table>\n\n后文。\n", title_hint="t")
+    parts = split_document(r.body, sample="t")
+    assert "".join(p.body for p in parts) == r.body
+    assert len(parts) > 1 and all(p.chars <= PART_MAX for p in parts)
+    assert parts[0].chars > PART_MAX // 2 and all(p.body.startswith("<tr>") for p in parts[1:])
+
+
+def test_renormalizing_wrapped_tables_keeps_repeated_rows():
+    """整理过的稿子再次导入：每页相同的续表表头、合计行落在页首尾窗口里，不能当页眉页脚删。"""
+    head, foot = "<tr><td>项目</td><td>名称</td></tr>", "<tr><td>合计</td><td>同上</td></tr>"
+    pages = "\n\n".join(
+        f"<!-- page {p} of 6 -->\n\n<table>{head}{_rows(80, p * 100)}{foot}</table>" for p in range(1, 7)
+    )
+    first = normalize(f"# 标题\n\n{pages}\n", title_hint="t")
+    assert first.summary["table_lines_wrapped"] == 6
+    again = normalize(first.text, title_hint="t")
+    assert again.body == first.body and again.summary["headers_removed"] == 0

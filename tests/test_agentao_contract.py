@@ -1419,3 +1419,22 @@ def test_session_survives_compaction_on_a_leading_system_only_server(real_kb: Pa
     for answer, meta in turns:
         assert answer == "答复"
         assert "incomplete" not in meta
+
+
+# ---------------------------------------------------------------- 超长行：read_file 截断、search_file_content 整行返回
+
+
+def test_search_returns_the_whole_line_that_read_file_clips(tmp_path: Path) -> None:
+    """入库提示与 SKILL.md 教模型用 `search_file_content` 读全超长行；上游若也给它加上每行上限，这条办法就失效了。"""
+    from agentao.tools.file_ops import ReadFileTool
+    from agentao.tools.search import SearchTextTool
+
+    from guanlan.catalog import READ_FILE_MAX_LINE_CHARS
+
+    line = "独有开头" + "字" * 30_000 + "行尾标记"
+    (tmp_path / "长.md").write_text(f"前\n{line}\n后\n", encoding="utf-8")
+    clipped = ReadFileTool().execute(file_path=str(tmp_path / "长.md"))
+    assert "行尾标记" not in clipped
+    assert f"[+{len(line) - READ_FILE_MAX_LINE_CHARS} chars]" in clipped
+    found = SearchTextTool().execute(pattern="独有开头", directory=str(tmp_path), file_pattern="长.md")
+    assert line in found

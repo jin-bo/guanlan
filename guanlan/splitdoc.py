@@ -48,6 +48,7 @@ BASENAME_MAX_BYTES = 200  # 整个 basename（含 .md）字节上限：Linux 按
 INDEX_SUFFIX = "目录"
 
 _HEADING_RE = re.compile(r"^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$")
+_TABLE_ROW_RE = re.compile(r"^\s*<tr\b", re.IGNORECASE)
 _SENTENCE_CUT_RE = re.compile(r"[。！？；!?;]+[”」』）)]*")
 
 # 切点优先级
@@ -113,6 +114,7 @@ def _split_long_line(line: str, eol: str) -> list[str]:
 
 def _units(body: str) -> list[_Unit]:
     units: list[_Unit] = []
+    rows: set[int] = set()  # 围栏外以 `<tr` 起头的行
     in_fence = False
     fence_mark = ""
     prev_blank = True
@@ -153,9 +155,29 @@ def _units(body: str) -> list[_Unit]:
                     cut = (_P_BLANK if prev_blank else None) if k == 0 else _P_SENTENCE
                     units.append(_Unit(piece, count_chars(piece), cut=cut))
             else:
+                if _TABLE_ROW_RE.match(content):
+                    rows.add(len(units))
                 units.append(_Unit(line, n, cut=_P_BLANK if prev_blank else None))
         prev_blank = blank
+    _allow_row_cuts(units, rows)
     return units
+
+
+def _allow_row_cuts(units: list[_Unit], rows: set[int]) -> None:
+    """整理时已按表行断开的表（normalize §3.4.1）仍超过 PART_MAX → 允许在表行之间切，与超长单行可在句末切同一优先级。
+
+    否则唯一的切点是表前空行，表前的标题会单独切成一份几个字的碎片。放得下一份的表不加切点，保持完整。
+    """
+    lo = 0
+    while lo < len(units):
+        hi = lo + 1  # units[lo:hi]：以可切处或空行为界的一段
+        while hi < len(units) and units[hi].cut is None and units[hi].text.strip():
+            hi += 1
+        if _chars(units, lo, hi) > PART_MAX:
+            for i in range(lo + 1, hi):
+                if i in rows:
+                    units[i].cut = _P_SENTENCE
+        lo = hi
 
 
 # ── 拆分 ─────────────────────────────────────────────────────────────────────
