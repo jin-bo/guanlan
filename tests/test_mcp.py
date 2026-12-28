@@ -76,8 +76,9 @@ def kb_mcp(tmp_path: Path) -> Path:
 
 
 def _as_mcp(kb: Path, cold: dict) -> dict:
-    """冷算信封 → MCP `search` 信封：只多出每条的 `kb_id` 与 `failed`（P4.38），其余逐字段相同。"""
-    return {**cold, "results": [{"kb_id": kb.name, **h} for h in cold["results"]], "failed": []}
+    """冷算信封 → MCP `search` 信封：只多出每条的 `kb_id`、`citation` 与 `failed`（P4.38 / P4.39），其余逐字段相同。"""
+    hits = [{"kb_id": kb.name, **h, "citation": None} for h in cold["results"]]
+    return {**cold, "results": hits, "failed": []}
 
 
 def _ok_runner(prompt, **kw):
@@ -207,6 +208,7 @@ def test_read_page_matches_core(kb_mcp):
         "path": "wiki/entities/DeFi.md",
         "title": page_title(meta, "DeFi"),
         "content": body,
+        "citations": [],
     }
 
 
@@ -607,7 +609,9 @@ def test_ask_returns_cited_answer(kb_mcp):
     mcp = build_mcp(kb_mcp, runner=runner)
     r = _run(mcp, lambda c: c.call_tool("ask", {"question": "什么是 DeFi?"}))
     assert r.is_error is False
-    assert r.structured_content == {"answer": "见 [[DeFi]]。", "failed": []}
+    out = r.structured_content
+    assert (out["answer"], out["failed"]) == ("见 [[DeFi]]。", [])
+    assert [(c["ref"], c["page"], c["raw"]) for c in out["citations"]] == [("[[DeFi]]", "wiki/entities/DeFi.md", None)]
     assert seen["permission_mode"] == "read-only"  # 只读姿态（与 CLI query 同源）
 
 

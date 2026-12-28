@@ -81,18 +81,18 @@ A full exchange (list, search, read), showing `arguments` and results:
 // tools/call search { "query": "管理办法", "kb_ids": ["policy", "standards"], "limit": 5 }
 { "ok": true, "query": "管理办法", "pages_searched": 2, "matched": 2,
   "results": [
-    { "kb_id": "policy", "page": "wiki/sources/管理办法.md", "title": "管理办法", "type": "source", "score": 1.57, "snippet": "…" },
-    { "kb_id": "standards", "page": "wiki/sources/管理办法.md", "title": "管理办法", "type": "source", "score": 1.57, "snippet": "…" } ],
+    { "kb_id": "policy", "page": "wiki/sources/管理办法.md", "title": "管理办法", "type": "source", "score": 1.57, "snippet": "…", "citation": { … } },
+    { "kb_id": "standards", "page": "wiki/sources/管理办法.md", "title": "管理办法", "type": "source", "score": 1.57, "snippet": "…", "citation": { … } } ],
   "failed": [] }
 
 // tools/call read_page { "kb_id": "policy", "path": "wiki/sources/管理办法.md" }
-{ "path": "wiki/sources/管理办法.md", "title": "管理办法", "content": "…" }
+{ "path": "wiki/sources/管理办法.md", "title": "管理办法", "content": "…", "citations": [] }
 
 // If you want GuanLan to answer (HTTP needs --allow-ask): tools/call ask { "question": "…", "kb_ids": ["policy"] }
-{ "answer": "… [[管理办法]] …", "failed": [] }
+{ "answer": "… [[管理办法]] …", "citations": [ … ], "failed": [] }
 
 // Across KBs: ask { "question": "…", "kb_ids": ["policy", "standards"] }
-{ "answer": "… [[policy:管理办法]] … [[standards:管理办法]] …", "failed": [] }
+{ "answer": "… [[policy:管理办法]] … [[standards:管理办法]] …", "citations": [ … ], "failed": [] }
 ```
 
 ### Asking across knowledge bases
@@ -106,6 +106,33 @@ When `ask` gets several `kb_ids`, each KB answers in parallel (up to 4 at a time
 - **Mind the model settings**: each KB answers with the model in its own `.env`; the merge uses the model of the first KB that answered, so **the other KBs' answers are sent to that model too**. If two KBs must not share a model service, don't put them in the same `ask`.
 
 Give the MCP client a long enough call timeout, since several KBs plus the merge can take minutes. For something faster and cheaper, let the client combine `search` and `read_page` itself.
+
+## Structured citations
+
+To turn citations into clickable links, use these fields instead of parsing `[[…]]` yourself:
+
+| Tool | Field | Content |
+|---|---|---|
+| `ask` | `citations` | Every citation in the answer |
+| `search` | `citation` on each hit | The source document when the hit is a source page, otherwise `null` |
+| `read_page` | `citations` | Filled only with `with_citations: true`: the page's source documents and the citations in its text that carry line numbers. It can be longer than the page itself |
+
+```jsonc
+{ "answer": "应每年检修([[标准甲|该标准]]:31)。",
+  "citations": [
+    { "ref": "[[标准甲|该标准]]:31", "kb_id": "标准",
+      "page": "wiki/sources/标准甲.md", "title": "标准甲",
+      "raw": "raw/std/标准甲.md", "raw_sha256": "…", "source_sha256": "…",
+      "version_status": "verified",
+      "line": 31, "line_end": null, "pdf_page": 5, "heading": "4.2 技术要求" } ],
+  "failed": [] }
+```
+
+- **Make the link**: find the `ref` text in the answer and replace it. An answer can contain both `[[甲]]:31` and `[[甲]]`, so replace the longer one first.
+- **Match the original file**: `source_sha256` is the SHA-256 of the uploaded original. Compare it with the hash of your own copy. `pdf_page` is the page number in the PDF.
+- **Check `version_status` before jumping to a position**: line, page and heading are given only for `verified` (the raw text matches the version the source page was built from). `drifted` means the raw text changed, `missing` means it is gone or unreadable, and `unknown` means no version was recorded. In those cases you can only open the page.
+- Anything uncertain is `null`. Citations of entity and concept pages have no source document. `ask` answers mostly cite pages without line numbers.
+- GuānLán does not build URLs and has no tool that reads `raw/`.
 
 ## Register in a client
 
@@ -205,4 +232,4 @@ When the model calls `activate_skill`, the terminal asks for consent (server, na
 - **HTTP's network trust boundary ≠ the injection trust boundary**: `--auth-token-env`/`--allowed-host` govern "who may connect, on which address" — an orthogonal trust line from P4.11's prompt-injection defense; neither substitutes for the other.
 - It is the **precursor to E2** ("remote / scoped MCP"); full OAuth / multi-tenant source-level scoping is left to E2.
 
-See: repo [`docs/P4.10-MCP宿主.md`](../../P4.10-MCP宿主.md), [`docs/P4.17-MCP远程传输.md`](../../P4.17-MCP远程传输.md), [`docs/P4.24-MCP技能发布.md`](../../P4.24-MCP技能发布.md).
+See: repo [`docs/P4.10-MCP宿主.md`](../../P4.10-MCP宿主.md), [`docs/P4.17-MCP远程传输.md`](../../P4.17-MCP远程传输.md), [`docs/P4.24-MCP技能发布.md`](../../P4.24-MCP技能发布.md), [`docs/P4.39-结构化引用.md`](../../P4.39-结构化引用.md).

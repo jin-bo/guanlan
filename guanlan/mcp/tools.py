@@ -33,6 +33,7 @@ from typing_extensions import TypedDict
 
 from mcp.server.mcpserver.exceptions import ToolError
 
+from ..citations import CitationResolver, parse_refs
 from ..graph import build_graph, graph_to_dict
 from ..health import run_health
 from ..lint import run_lint
@@ -72,6 +73,7 @@ __all__ = [
     "tool_health",
     "tool_lint",
     "tool_ask",
+    "ask_answer",
 ]
 
 _F = TypeVar("_F", bound=Callable[..., Any])
@@ -122,6 +124,23 @@ class _KbFailure(TypedDict):
     error: str
 
 
+class Citation(TypedDict):
+    """一条结构化引用（P4.39，字段含义见 docs/P4.39-结构化引用.md §2）。拿不准的字段一律为空。"""
+
+    ref: str | None  # 文中的原样引用文本，供调用方在正文里定位并换成链接
+    kb_id: str
+    page: str | None  # 找不到这一页 → None
+    title: str | None
+    raw: str | None
+    raw_sha256: str | None
+    source_sha256: str | None  # 上传原件的指纹
+    version_status: str | None  # verified / drifted / unknown / missing；不是 source 页 → None
+    line: int | None
+    line_end: int | None
+    pdf_page: int | None
+    heading: str | None
+
+
 class _SearchHit(TypedDict):
     kb_id: str
     page: str
@@ -129,6 +148,7 @@ class _SearchHit(TypedDict):
     type: str
     score: float
     snippet: str
+    citation: Citation | None  # 命中 source 页时是它的来源文档，否则 None
 
 
 class SearchEnvelope(TypedDict):
@@ -151,6 +171,7 @@ class PageEnvelope(TypedDict):
     path: str
     title: str
     content: str
+    citations: list[Citation]  # 只在 `with_citations` 时填，否则为空列表
 
 
 class _PageRef(TypedDict):
@@ -196,6 +217,7 @@ class AskEnvelope(TypedDict):
     """`ask` 信封：观澜只读 Agentao 综合出的带 `[[引用]]` 答案；`failed` 同 `search`（P4.38）。"""
 
     answer: str
+    citations: list[Citation]
     failed: list[_KbFailure]
 
 
@@ -297,7 +319,12 @@ def tool_search_kbs(
         "query": next(iter(found.values()))["query"],
         "pages_searched": sum(r["pages_searched"] for r in found.values()),
         "matched": sum(r["matched"] for r in found.values()),
-        "results": [{"kb_id": k, **hit} for k, r in found.items() for hit in r["results"]],
+        "results": [
+            {"kb_id": k, **hit, "citation": resolver.source(hit["page"])}
+            for k, r in found.items()
+            for resolver in (CitationResolver(kbs[k], k),)
+            for hit in r["results"]
+        ],
         "failed": failed,
     }
 
@@ -377,7 +404,12 @@ def _resolve_page_name(root: Path, name: object) -> str:
 
 @guard("read_page")
 def tool_read_page(
-    path: str | None = None, name: str | None = None, *, root: Path
+    path: str | None = None,
+    name: str | None = None,
+    with_citations: bool = False,
+    *,
+    root: Path,
+    kb_id: str,
 ) -> PageEnvelope:
     """读单页正文（容错档：坏/缺 frontmatter 不崩，`page_title` 回退 stem）。
 
@@ -392,16 +424,20 @@ def tool_read_page(
 
     `content` = 正文 body（剥 frontmatter）；信封里的 `path` 恒为实际读到的那页（按名命中时客户端据此
     引用，也看得出别名落到了哪页）。
+
+    `with_citations` 默认关：有的页带几百条来源，总是附上会让模型客户端多读几倍于正文的内容（P4.39 D4）。
     """
     if (path is None) == (name is None):
         raise ToolError("read_page 须恰好提供 path 或 name 之一。")
     rel = path if path is not None else _resolve_page_name(root, name)
     page_file = _safe_wiki_file(root, rel)  # 按名命中的 owner 也过这一道：读页只有一个出口
     meta, body = load_page(page_file)
+    rel = page_file.relative_to(root).as_posix()
     return {
-        "path": page_file.relative_to(root).as_posix(),
+        "path": rel,
         "title": page_title(meta, page_file.stem),
         "content": body,
+        "citations": CitationResolver(root, kb_id).page(rel, meta, body) if with_citations else [],
     }
 
 
@@ -467,7 +503,15 @@ def tool_lint(*, root: Path) -> ReportEnvelope:
 
 
 @guard("ask")
-def tool_ask(
+def tool_ask(question: str, model: str | None, *, root: Path, kb_id: str, **kwargs: Any) -> AskEnvelope:
+    """问一个库：`ask_answer` 的答案原样，另附从答案里解析出的引用（P4.39）。"""
+    answer = ask_answer(question, model, root=root, **kwargs)
+    resolver = CitationResolver(root, kb_id)
+    return {"answer": answer, "citations": [resolver.ref(r) for r in parse_refs(answer)], "failed": []}
+
+
+@guard("ask")
+def ask_answer(
     question: str,
     model: str | None,
     *,
@@ -475,7 +519,7 @@ def tool_ask(
     startup_model: str | None,
     runner: AgentRunner | None,
     search_cache: CorpusCache | None = None,
-) -> AskEnvelope:
+) -> str:
     """把问题交给观澜只读 Agentao 综合出**带 `[[引用]]`** 的答案（决策P4.10-5/15）。
 
     复用 CLI query 只读子进程路径（`run_agent_task(build_query_prompt(...),
@@ -501,4 +545,4 @@ def tool_ask(
     )
     if not run_result.ok:
         raise ToolError(run_result.final_text or "Agentao 运行失败。")
-    return {"answer": run_result.final_text, "failed": []}
+    return run_result.final_text

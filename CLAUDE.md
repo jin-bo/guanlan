@@ -54,6 +54,7 @@ uv run pytest                            # run all tests
 uv run pytest tests/test_web.py          # P4 Web host tests (skipped if guanlan-wiki[web] absent)
 uv run pytest tests/test_mcp.py          # P4.10 MCP host tests (skipped if guanlan-wiki[mcp] absent)
 uv run pytest tests/test_mcp_multikb.py  # P4.38 several KBs in one MCP server (kb_id selection, grouped search, partial failure, cross-KB ask: citation check, fallback, timeout)
+uv run pytest tests/test_citations.py  # P4.39 structured citations (ref parsing, version status, raw location, MCP fields; end-to-end: ref in the answer → original file hash → PDF page)
 uv run pytest tests/test_web_tasks.py    # P4.33 background task center (TaskStore, /api/tasks, restart recovery, retention, cancel + rollback)
 uv run pytest tests/test_pgroup.py tests/test_web_writeblock.py  # P4.33 §4.6 leftover Agent process groups (real `sleep` groups; POSIX only): probe, runtime spawn hook, startup probe, write block / recheck / release
 uv run pytest tests/test_doctor.py        # P4.34 Web checkup aggregation (/api/doctor: grouping, broken-link dedup, counts; §6.1 quote deep check /api/doctor/quotes; §6.2 index fix = `reindex` task kind)

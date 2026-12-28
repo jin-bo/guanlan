@@ -107,13 +107,15 @@ _READ_ONLY_ASK = ToolAnnotations(
 _SEARCH_DESC = (
     "确定性整页召回（BM25 + 中文 2-gram + 标题/别名加权），按相关度降序返回候选页 + 片段。"
     "**优先用它召回候选页**再 `read_page` 综合，比裸列目录更全（命中正文、别名、跨义）。"
-    "page 字段带 `wiki/` 前缀、可直接喂 `read_page`。纯读、不写盘。"
+    "page 字段带 `wiki/` 前缀、可直接喂 `read_page`。命中 source 页时，`citation` 给出它的来源文档与版本。"
+    "纯读、不写盘。"
 )
 _READ_PAGE_DESC = (
     "读取单页正文。`path` 与 `name` 恰好给一个：`path` 用 `search` 结果里的 page 字段（相对库根、"
     "带 `wiki/` 前缀，如 `wiki/entities/DeFi.md`）；`name` 传页名、别名或正文里 `[[链接]]` 的文字，"
     "按页名/别名解析到库内页——用于顺着正文内链读页，省一次 `search`。返回的 path 是实际读到的页。"
-    "坏/缺 frontmatter 不报错。纯读、不写盘。"
+    "坏/缺 frontmatter 不报错。`with_citations=true` 时另返回 `citations`：本页的来源文档，以及正文中带行号的引用"
+    "对应的原文位置。它可能比正文还长，只在要做可点击引用时才开。纯读、不写盘。"
 )
 _LIST_PAGES_DESC = (
     "枚举库内全部非 config 内容页（path/title/type）。**无分页**——大库上请先用 `search` 收窄。"
@@ -131,6 +133,7 @@ _LINT_DESC = "图感知结构 lint：孤儿 / 断链 / 缺失实体（零 LLM，
 _ASK_DESC = (
     "把问题交给观澜自己的只读 Agentao，综合出**带 `[[引用]]`** 的答案（重路径：慢 + 费 token）。"
     "**不是检索面的替代**——优先 `search`+`read_page` 自行综合，仅当需要观澜式带引用综合时才用它。"
+    "`citations` 按答案中的原样引用文本（`ref`）给出对应的页、来源文档与原文位置。"
 )
 
 _LIST_KBS_DESC = "列出本服务挂的知识库（`kb_id` 与名称）。只有一个库时用不到它。纯读、不写盘。"
@@ -235,19 +238,28 @@ def build_mcp(
 
     one = _MULTI_ONE if multi else ""
 
-    async def on_kb(tool, kb_id: str, *args, **kwargs):
+    async def on_kb(tool, chosen: str, *args, **kwargs):
         """在工作线程里选库并跑单库工具：选库要探目录，库在网络盘上卡住时不能拖住事件循环。"""
         return await anyio.to_thread.run_sync(
-            lambda: tool(*args, root=pick_kb(kbs, kb_id), **kwargs)
+            lambda: tool(*args, root=pick_kb(kbs, chosen), **kwargs)
         )
 
     @mcp.tool(name="read_page", description=_READ_PAGE_DESC + one, annotations=_READ_ONLY)
-    async def read_page(path: str = "", name: str = "", kb_id: str = "") -> PageEnvelope:
+    async def read_page(
+        path: str = "", name: str = "", kb_id: str = "", with_citations: bool = False
+    ) -> PageEnvelope:
         # P4.24：`name` 是新增的可选入参（按页名顺链）；只传 `path` 的旧调用字节等价（决策P4.24-12）。
         # 注解**必须是纯 `str`**、不能写 `str | None`：SDK 对非纯 str 注解的入参会先 `json.loads`，解析出
         # 列表/对象/布尔/null 就替换原值——`name="[[2024]]"` 会变成列表、`name="null"` 会变成 None。
         # 故用空串表「未提供」（代价：`path=""` 从「越界」改报「须恰好提供一个」，两者都是错误返回）。
-        return await on_kb(tool_read_page, kb_id, path or None, name or None)
+        return await on_kb(
+            tool_read_page,
+            kb_id,
+            path or None,
+            name or None,
+            with_citations,
+            kb_id=kb_id or next(iter(kbs)),
+        )
 
     @mcp.tool(name="list_pages", description=_LIST_PAGES_DESC + one, annotations=_READ_ONLY)
     async def list_pages(kb_id: str = "") -> PagesEnvelope:
