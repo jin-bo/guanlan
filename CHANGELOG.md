@@ -12,6 +12,10 @@
 - **一个 MCP 服务可挂多个知识库**（#296、#297，`guanlan/mcp/`）：`guanlan mcp --kb 制度=/srv/kb/a --kb 标准=/srv/kb/b`。新增 `list_kbs`；`search` 可用 `kb_ids` 选库、不给即查全部，结果按库分组并带 `kb_id`，查不了的库列在 `failed`；读页、列页、图谱、体检用 `kb_id` 指定库，`ask` 见下条。单库用法不变，`search` 返回里多出 `kb_id` 与 `failed` 两个字段。随 MCP 发布的 `guanlan-query` 补了多库说明，另存过它的客户端需重新获取。
 - **MCP `ask` 可跨库问答**（#296、#297，`guanlan/mcp/crossask.py`）：`kb_ids` 给多个库时，各库并行作答，再调一次模型汇总成一份，引用写成 `[[库:页]]`。每库限时 300 秒，没查成的库写进新增的 `failed` 字段并在答案末尾注明，其他库照常返回；汇总失败或引用对不上时改为按库分列。问 N 个库要调 N+1 次模型，汇总用第一个答成的库的模型配置。只问一个库时答案与以前相同。
 
+### 修复
+
+- **heal 不再把 source 页自己的行号写成 raw 行号**（`skills/guanlan-wiki/references/heal.md`）：原文写「出处指向 source 页的一行」，有歧义。某实际库 heal 新建的概念页、实体页，能用引文核对的 13 处行号都写成了 source 页的行号（或差一行），`check`、`quotes` 都不报。现在写明行号是 `raw/` 原文的行号；引用页没给行号时只写 `[[source 页]]`，不自己找；引用页本身是 source 页时怎么写也补了规则和正误示例。已写错的行号不会自动改正。全局安装的技能需重跑 `guanlan install-skill`。
+
 ## [0.1.50] - 2026-12-26
 
 ### 新增
