@@ -564,6 +564,7 @@ def create_app(
         idle_ttl=IDLE_TTL_SECONDS if reader else None,
         profile=profile,  # P5.5.2：只有对话会话带画像；回填等作业不经这里（决策W8）
         background_agents=background_agents,  # P4.37：None = 关
+        read_uploads=not reader,  # 对话附件要靠 Agent 自己读；reader 是多人共用，不放行
     )
     app.state.conversations = conversations
     app.state.reader = reader

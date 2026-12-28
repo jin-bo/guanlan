@@ -305,6 +305,7 @@ class Conversation:
         mcp_registry: object = _UNSET,
         profile: ProfileSource | None = None,
         background_agents: int | None = None,
+        read_uploads: bool = False,
     ) -> None:
         # 先于一切副作用（skill 安装 / transport / policy_fs）拦非法姿态（决策P4.5-1）。
         _check_web_mode(mode)
@@ -401,7 +402,9 @@ class Conversation:
         # 层①（决策P4.5-2）：构造期注入 PolicyFileSystem wrapper（姿态无关、装一次），包住
         # agent.filesystem，对经该 capability 的结构化写守 immutable 集（raw/ + AGENTAO.md）。
         # 它还在可写 turn 内记 per-turn 写日志（wiki/ + SCHEMA.md），供撤销本轮写（§3）。
-        self._policy_fs = make_policy_fs(kb)
+        # 只读姿态下它另限制读取范围：Agent 只能读到 wiki/、raw/ 等，读不到 .env、日志和库外文件。
+        self._policy_fs = make_policy_fs(kb, read_uploads=read_uploads)
+        self._policy_fs.limit_reads(mode == "read-only")
 
         # transport 在构造期冻结三类回调：token 流式（LLM_TEXT→chunk，事后改属性是死代码）、
         # P4.15a confirm（ASK → 经 SSE 弹给人、阻塞回传布尔）、P4.15b ask_user（模型提问）。
@@ -505,13 +508,18 @@ class Conversation:
         """运行期切姿态：经 `agent.set_permission_mode` 一次翻齐两点（engine 预设 +
         tool_runner.readonly），并发 PERMISSION_MODE_CHANGED（开了 replay 时有据可查）。
 
-        只翻「能不能写」，**不动层① wrapper**（wrapper 姿态无关、守「写到哪」，决策P4.5-2/5）。
+        翻「能不能写」；层① wrapper 的写规则与姿态无关、不动（守「写到哪」，决策P4.5-2/5），只随姿态开关它的
+        读取限制：收紧先于切姿态、放开后于切姿态，切换失败时停在较严的一边。
         绝不接受 full-access/plan（决策P4.5-1）：非 WEB_MODES → ValueError，端点转 422——
         agentao 收得下它们，故必须拦在本层、先于调用。
         """
         _check_web_mode(mode)  # 端点转 422；绝不接受 full-access/plan
+        read_only = mode == "read-only"
+        if read_only:
+            self._policy_fs.limit_reads(True)
         self.agent.set_permission_mode(mode)
         self._mode = mode
+        self._policy_fs.limit_reads(read_only)
 
     @property
     def mode(self) -> str:
