@@ -1,0 +1,33 @@
+# 观澜只读 MCP 服务。用法见 docs/guide/zh/09-linux-部署.md。
+# 放到 /etc/systemd/system/，按需改 ExecStart 里的库路径与参数。
+[Unit]
+Description=GuanLan read-only MCP server
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+# 与入库用同一个用户：新建的页面权限是 0600，换个用户就读不到。
+User=guanlan
+Group=guanlan
+WorkingDirectory=/var/lib/guanlan
+# `ask` 要在 PATH 里找到 agentao，所以虚拟环境的 bin 不能省。
+Environment=PATH=/opt/guanlan/venv/bin:/usr/local/bin:/usr/bin:/bin
+# 内含 GUANLAN_MCP_TOKEN；文件归 root、权限 0600。
+EnvironmentFile=/etc/guanlan/mcp.env
+ExecStart=/opt/guanlan/venv/bin/guanlan -C /srv/guanlan/kb mcp --transport http --host 127.0.0.1 --port 8766 --auth-token-env GUANLAN_MCP_TOKEN
+Restart=on-failure
+RestartSec=5
+# 正常停服时进程按 SIGTERM 退出。
+SuccessExitStatus=143
+TimeoutStopSec=30
+
+# 整个系统只读（含知识库），只有服务用户的主目录可写：
+# `ask` 要用 ~/.agentao/ 放技能与日志。
+ProtectSystem=strict
+ReadWritePaths=/var/lib/guanlan
+PrivateTmp=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

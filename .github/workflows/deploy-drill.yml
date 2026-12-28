@@ -1,0 +1,57 @@
+name: 部署演练
+
+# 在一次性虚拟机上照部署指南装一遍 systemd 服务，再演练中断、备份、恢复、续跑（#300）。
+# 用真的 agentao 连本地假模型，不需要密钥。只在相关文件改动时跑；也可手动触发。
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - "deploy/**"
+      - "tests/deploy/**"
+      - ".github/workflows/deploy-drill.yml"
+      - "guanlan/mcp/**"
+      - "guanlan/oneclick.py"
+      - "guanlan/kblock.py"
+      - "guanlan/preimage.py"
+      - "guanlan/runtime.py"
+      - "guanlan/web/tasks.py"
+      - "pyproject.toml"
+      - "uv.lock"
+  pull_request:
+    branches: [main]
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-drill-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  drill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: 装 uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      # 用系统自带的 Python：uv 下载的那份在 runner 的主目录里，服务用户读不到。
+      - name: 打包并装到 /opt/guanlan/venv
+        run: |
+          uv build --wheel
+          sudo install -d -o "$USER" /opt/guanlan
+          uv venv --python /usr/bin/python3 /opt/guanlan/venv
+          uv export --locked --no-default-groups --extra mcp --extra web --no-emit-project -o /tmp/requirements.txt >/dev/null
+          uv pip install --python /opt/guanlan/venv/bin/python -r /tmp/requirements.txt dist/*.whl
+
+      - name: 演练
+        run: tests/deploy/drill.sh
+        env:
+          GUANLAN_DRILL: disposable-vm

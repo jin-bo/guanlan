@@ -52,6 +52,8 @@ guanlan -C my-wiki mcp --transport http \
 
 ### 探活与日志
 
+> 在 Linux 上常驻运行、备份与恢复见 [Linux 部署](09-linux-部署.md)。
+
 `GET /healthz` 供 systemd 定时检查、负载均衡等使用,**免 token**:
 
 | 情况 | 响应 |
