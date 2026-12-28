@@ -4,6 +4,11 @@ import asyncio
 import errno
 import os
 import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -15,6 +20,8 @@ pytest.importorskip("mcp.server.mcpserver")
 
 from mcp import Client  # noqa: E402
 
+from guanlan import stopscope  # noqa: E402
+from guanlan.mcp import crossask  # noqa: E402
 from guanlan.mcp import server as mcp_server  # noqa: E402
 from guanlan.mcp import tools as mcp_tools  # noqa: E402
 from guanlan.mcp.server import build_mcp, parse_kbs, serve_mcp  # noqa: E402
@@ -171,11 +178,172 @@ def test_ask_runs_in_the_chosen_kb(kbs):
 
     mcp = build_mcp(kbs, runner=runner)
     assert _call(mcp, "ask", {"question": "q", "kb_ids": ["标准"]}).structured_content == {
-        "answer": "见 [[管理办法]]"
+        "answer": "见 [[管理办法]]",
+        "failed": [],
     }
     assert "可选" in _error(_call(mcp, "ask", {"question": "q"}))
-    assert "一次只能问一个" in _error(_call(mcp, "ask", {"question": "q", "kb_ids": ["制度", "标准"]}))
-    assert seen == [kbs["标准"].resolve()]  # 两次报错都没有起模型
+    assert "可选" in _error(_call(mcp, "ask", {"question": "q", "kb_ids": ["制度", "没有"]}))
+    assert "不能为空" in _error(_call(mcp, "ask", {"question": " ", "kb_ids": ["制度", "标准"]}))
+    assert seen == [kbs["标准"].resolve()]  # 三次报错都没有起模型
+
+
+# ───────────────────────── 跨库问答（二期） ─────────────────────────
+
+BOTH = {"question": "怎么管", "kb_ids": ["制度", "标准"]}
+
+
+def _cross_runner(kbs, *, merged=None, fail=(), calls=None):
+    """各库按目录作答；汇总（不挂 skill 的那次）返回 `merged`。"""
+    names = {root.resolve(): kb_id for kb_id, root in kbs.items()}
+
+    def runner(prompt, **kw):
+        kb_id = names[kw["working_directory"]]
+        is_merge = kw["skills"] == ()
+        if calls is not None:
+            calls.append(("汇总" if is_merge else kb_id, prompt, kw))
+        if is_merge:
+            return merged if isinstance(merged, AgentRunResult) else AgentRunResult(ok=True, final_text=merged)
+        if kb_id in fail:
+            return AgentRunResult(ok=False, final_text="模型连不上")
+        return AgentRunResult(ok=True, final_text=f"{kb_id}说见 [[管理办法#一|办法]]。")
+
+    return runner
+
+
+def test_cross_ask_merges_with_kb_tagged_citations(kbs):
+    calls = []
+    good = "制度要比价 [[制度:管理办法]]，标准要检修 [[标准:管理办法|办法]]。"
+    r = _call(build_mcp(kbs, runner=_cross_runner(kbs, merged=good, calls=calls)), "ask", BOTH)
+    assert r.structured_content == {"answer": good, "failed": []}
+    assert sorted(c[0] for c in calls) == sorted(["制度", "标准", "汇总"])  # N+1 次
+    name, prompt, kw = calls[-1]
+    assert name == "汇总" and kw["permission_mode"] == "read-only"
+    assert "[[制度:管理办法#一|办法]]" in prompt and "[[标准:管理办法#一|办法]]" in prompt
+
+
+@pytest.mark.parametrize(
+    "merged",
+    [
+        "编的 [[制度:没有这页]]",
+        "串库 [[管理办法]]",
+        "一条引用都没留",
+        "  ",
+        AgentRunResult(ok=False, final_text="超限"),
+    ],
+)
+def test_cross_ask_falls_back_to_sections(kbs, merged):
+    """汇总失败、引用不在各库答案里、或引用全丢了：按库分列，各库答案不丢。"""
+    out = _call(build_mcp(kbs, runner=_cross_runner(kbs, merged=merged)), "ask", BOTH).structured_content
+    assert "未能汇总" in out["answer"] and out["failed"] == []
+    assert "## 制度\n\n制度说见 [[制度:管理办法#一|办法]]" in out["answer"]
+    assert "## 标准\n\n标准说见 [[标准:管理办法#一|办法]]" in out["answer"]
+
+
+def test_cross_ask_partial_failure_is_named_and_skips_merge(kbs):
+    """只有一个库答成：不再调模型汇总，引用照样带库；宿主写明没查成的库。"""
+    calls = []
+    runner = _cross_runner(kbs, fail=("制度",), calls=calls)
+    out = _call(build_mcp(kbs, runner=runner), "ask", BOTH).structured_content
+    assert out["answer"].startswith("标准说见 [[标准:管理办法#一|办法]]")
+    assert "未能查询：制度" in out["answer"]
+    assert out["failed"] == [{"kb_id": "制度", "error": "模型连不上"}]
+    assert "汇总" not in [c[0] for c in calls]
+
+
+def test_cross_ask_all_failed_is_an_error(kbs):
+    msg = _error(_call(build_mcp(kbs, runner=_cross_runner(kbs, fail=("制度", "标准"))), "ask", BOTH))
+    assert "制度：模型连不上" in msg and "标准：模型连不上" in msg
+
+
+@pytest.mark.skipif(os.name != "posix", reason="假 agentao 是 shell 脚本")
+def test_cross_ask_times_out_one_kb_with_real_subprocess(kbs, tmp_path, monkeypatch):
+    """真子进程：一个库卡住，到时限整组结束、写进 failed；另一个库照常返回。"""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "agentao"
+    slow = kbs["制度"].resolve()
+    fake.write_text(
+        "#!/bin/sh\ncat >/dev/null\n"
+        f'[ "$(pwd -P)" = "{slow}" ] && sleep 60\n'
+        """printf '%s' '{"status":"ok","final_text":"见 [[管理办法]]"}'\n""",
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr("guanlan.skill.ensure_skill_available", lambda *_a, **_k: None)
+    monkeypatch.setattr(crossask, "ASK_TIMEOUT_S", 2.0)
+    start = time.monotonic()
+    out = _call(build_mcp(kbs), "ask", BOTH).structured_content
+    assert time.monotonic() - start < 30
+    assert [f["kb_id"] for f in out["failed"]] == ["制度"] and "超过 2 秒" in out["failed"][0]["error"]
+    assert "[[标准:管理办法]]" in out["answer"]
+
+
+def test_tagging_leaves_fenced_chart_data_alone():
+    text = "见 [[甲]] 与 `[[乙]]`。\n\n```flint\n{\"data\": [[1,2]]}\n```\n"
+    tagged = crossask._tag_citations(text, "库")
+    assert tagged == text.replace("[[甲]]", "[[库:甲]]").replace("[[乙]]", "[[库:乙]]")
+    assert crossask._citations(tagged) == {("库", "甲"), ("库", "乙")}
+
+
+@pytest.mark.skipif(os.name != "posix", reason="进程组语义只在 POSIX 上")
+def test_sigterm_stops_time_limited_children(tmp_path):
+    """服务被终止时，跨库问答在自己会话里的子进程也要一起停，不留孤儿。"""
+    pid_file = tmp_path / "pid"
+    code = f"""
+import threading, time
+from guanlan import stopscope
+from guanlan.mcp.server import _stop_children_on_kill
+from guanlan.runtime import _run_in_new_session
+_stop_children_on_kill()
+def work():
+    with stopscope.time_limit(60):
+        _run_in_new_session(["sh", "-c", "echo $$ > {pid_file}.tmp; mv {pid_file}.tmp {pid_file}; exec sleep 60"],
+                            input="", capture_output=True, text=True, start_new_session=True)
+threading.Thread(target=work, daemon=True).start()
+time.sleep(60)
+"""
+    server = subprocess.Popen([sys.executable, "-c", code], stderr=subprocess.DEVNULL)
+    child = None
+    try:
+        deadline = time.monotonic() + 30
+        while not pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        child = int(pid_file.read_text())
+        server.terminate()
+        assert server.wait(timeout=10) == -signal.SIGTERM
+        with pytest.raises(ProcessLookupError):
+            os.kill(child, 0)
+        child = None
+    finally:
+        server.kill()
+        server.wait()
+        if child is not None:
+            os.kill(child, signal.SIGKILL)
+
+
+def test_http_stop_signal_stops_time_limited_children(kbs, monkeypatch):
+    """HTTP 停服（Ctrl+C / SIGTERM）先停跨库子进程，否则 uvicorn 会等它们跑到时限。"""
+    import uvicorn
+
+    monkeypatch.setattr(stopscope, "_closing", threading.Event())  # 真标志置位后不复原，别影响其他用例
+    seen = []
+
+    def run(self):
+        self.started = True
+        with stopscope.time_limit(60) as event:
+            self.handle_exit(signal.SIGINT, None)
+            seen.append((event.is_set(), self.should_exit))
+
+    monkeypatch.setattr(uvicorn.Server, "run", run)
+    # 真的 handle_exit 被 sse_starlette 换过，会置进程级的「正在退出」，之后同进程的 HTTP 用例全被断开。
+    monkeypatch.setattr(
+        uvicorn.Server, "handle_exit", lambda self, sig, frame: setattr(self, "should_exit", True)
+    )
+    mcp_server._serve_http(build_mcp(kbs), host="127.0.0.1", port=8766, allowed_hosts=None, token=None)
+    assert seen == [(True, True)]
+    with pytest.raises(stopscope.StopRequested), stopscope.time_limit(60):
+        pass  # 退出途中不再起新的子进程
 
 
 def test_single_kb_needs_no_kb_id_and_descriptions_unchanged(kbs):

@@ -607,7 +607,7 @@ def test_ask_returns_cited_answer(kb_mcp):
     mcp = build_mcp(kb_mcp, runner=runner)
     r = _run(mcp, lambda c: c.call_tool("ask", {"question": "什么是 DeFi?"}))
     assert r.is_error is False
-    assert r.structured_content == {"answer": "见 [[DeFi]]。"}
+    assert r.structured_content == {"answer": "见 [[DeFi]]。", "failed": []}
     assert seen["permission_mode"] == "read-only"  # 只读姿态（与 CLI query 同源）
 
 
