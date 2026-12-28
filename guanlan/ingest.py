@@ -46,7 +46,8 @@ INGEST_PROMPT = (
     "{context}"
     "本篇的行数、字数与标题行号见文末〈资料结构〉，**不要再用任何工具统计行数或字数**；"
     "超过 2000 行或 4 万字的长资料按其中的标题区间用 `read_file` 的 `offset`/`limit` 分段读到末尾、逐段处理，不要只读开头；"
-    "〈资料结构〉列出的超长行会被 `read_file` 截断，引用其内容前留意这一点；"
+    "〈资料结构〉列出的超长行，`read_file` 只显示开头；要引用或概括其内容，先用 `search_file_content` 取回整行，"
+    "**不得因此写「原文被截断」「不可读」**，没读全就不要写数量、范围或「未列出」这类结论；"
     "`wiki/overview.md` 不必整读：文末〈overview 结构〉给出它的标题行与行号，"
     "按本篇主题用 `read_file` 的 `offset`/`limit` 读相关章节，需要跨章节综合时再扩展（全文较短时可直接整读）；"
     "决定修改时先读全待改范围再改，`read_file` 回报截断时按提示用 `offset` 续读；"
@@ -132,7 +133,7 @@ def _raw_structure_block(kb: Path, rel: str) -> str:
     if ro.long_lines:
         print(
             f"ℹ 资料有 {len(ro.long_lines)} 行超过 {READ_FILE_MAX_LINE_CHARS:,} 字，"
-            "`read_file` 只回这些行的开头部分；已在〈资料结构〉中列出。",
+            "`read_file` 只回这些行的开头部分；已在〈资料结构〉中列出，并写明读全的办法。",
             file=sys.stderr,
         )
     return f"〈资料结构〉{ro.text}\n〈资料结构完〉"

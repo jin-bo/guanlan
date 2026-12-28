@@ -516,3 +516,52 @@ def test_join_skips_page_end_footnotes():
     body = _body(normalize(text, title_hint="x").text)
     assert "页末的斗争。" in body and "> ① 这是一条脚注。" in body
     assert "\n争。" not in body
+
+
+# ── 超长表格行断开 ────────────────────────────────────────────────────────────
+
+
+def _rows(n: int, start: int = 0) -> str:
+    return "".join(f"<tr><td>{i}</td><td>第{i}项的名称与参数</td></tr>" for i in range(start, start + n))
+
+
+def test_long_table_line_wrapped_between_rows_only():
+    table = f"<table><tbody>{_rows(80)}</tbody></table><table><tr><td>续表</td></tr>{_rows(3, 80)}</table>"
+    r = normalize(f"# 标题\n\n前文。\n\n{table}\n\n后文。\n", title_hint="t")
+    body = _body(r.text)
+    assert table in body.replace("</tr>\n<tr", "</tr><tr").replace("<table>\n<tr", "<table><tr")  # 只多了换行
+    rows = [ln for ln in body.split("\n") if "<td>" in ln]
+    assert len(rows) == 84 and all(ln.count("<tr>") == 1 for ln in rows)
+    assert r.summary["table_lines_wrapped"] == 1
+    assert r.chars == count_chars(f"# 标题\n前文。\n{table}\n后文。")
+    again = normalize(r.text, title_hint="t")
+    assert again.body == r.body and "table_lines_wrapped" not in again.summary
+
+
+def test_table_wrap_leaves_other_lines_alone():
+    short = f"<table>{_rows(3)}</table>"
+    long = f"<table>{_rows(80)}</table>"
+    keep = [short, f"```html\n{long}\n```", f"| 甲 | {long} |", f"> {long}", f"- {long}", "GATC" * 700]
+    r = normalize("# 标题\n\n" + "\n\n".join(keep) + "\n", title_hint="t")
+    for block in keep:
+        assert block in r.body
+    assert "table_lines_wrapped" not in r.summary
+
+
+def test_table_wrap_handles_line_starting_inside_a_cell():
+    """单元格自带换行时，表格后半截的行以单元格文字开头，还可能长得像列表项。"""
+    r = normalize(f"# 标题\n\n<table><tr><td>甲\n1) 乙</td></tr>{_rows(80)}</table>\n", title_hint="t")
+    assert r.summary["table_lines_wrapped"] == 1
+    assert max(map(len, r.body.split("\n"))) < 200
+
+
+def test_wrapped_table_stays_in_one_part():
+    from guanlan.splitdoc import PART_MAX, split_document
+
+    para = "这是一段用来占篇幅的正文。" * 100
+    text = "# 标题\n\n" + "\n\n".join([para] * 25 + [f"<table>{_rows(400)}</table>"] + [para] * 25)
+    r = normalize(text, title_hint="t")
+    assert r.summary["table_lines_wrapped"] == 1
+    parts = split_document(r.body, sample="t")
+    assert len(parts) > 1 and all(p.chars <= PART_MAX for p in parts)
+    assert all(p.body.count("<table>") == p.body.count("</table>") for p in parts)

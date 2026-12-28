@@ -299,7 +299,8 @@ def overview_outline(path: Path) -> str | None:
 
 # ---- 资料结构（ingest 的 raw 原文规模 + 标题行号） ----
 # agentao `read_file` 的两道硬限（agentao/tools/file_ops.py：MAX_LINES_DEFAULT / MAX_LINE_LENGTH）：
-# 不带 limit 只回前 2000 行；单行（去行尾后）超过 2000 字只回前 2000 字——按行号分段读也读不到被截的部分。
+# 不带 limit 只回前 2000 行；单行（去行尾后）超过 2000 字只回前 2000 字——按行号分段读也读不到被截的部分，
+# 但 `search_file_content` 返回整行（契约测试钉住，见 tests/test_agentao_contract.py）。
 READ_FILE_MAX_LINES = 2000
 READ_FILE_MAX_LINE_CHARS = 2000
 # 「长资料」口径：超过任一项即算。字数阈值 = agentao 单个工具结果的落盘线（超出只留首 8k + 尾 32k）。
@@ -372,7 +373,8 @@ def raw_outline(path: Path, *, budget: int | None = None) -> RawOutline | None:
         more = f" 等 {len(long_lines)} 处" if len(long_lines) > _LONG_LINES_LISTED else ""
         out.append(
             f"超过 {READ_FILE_MAX_LINE_CHARS:,} 字的行 {len(long_lines)} 处（`read_file` 只回这些行的前 "
-            f"{READ_FILE_MAX_LINE_CHARS:,} 字，其余部分读不到）：{shown}{more}"
+            f"{READ_FILE_MAX_LINE_CHARS:,} 字，**原文是完整的**；要读全行，用 `search_file_content` 搜该行里一段独有文字）："
+            f"{shown}{more}"
         )
     listed: list[str] = []
     if headings:

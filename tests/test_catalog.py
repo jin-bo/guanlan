@@ -286,6 +286,8 @@ def test_raw_outline_reports_long_lines_at_exact_threshold(tmp_path: Path):
     ro = raw_outline(p)
     assert ro.long_lines == ((3, n + 1),)
     assert f"L3（{n + 1:,} 字）" in ro.text
+    # 说「读不到」会让模型把工具的显示上限记成资料缺损；要给出读全的办法
+    assert "原文是完整的" in ro.text and "`search_file_content`" in ro.text and "读不到" not in ro.text
 
 
 def test_raw_outline_long_flags(tmp_path: Path):
