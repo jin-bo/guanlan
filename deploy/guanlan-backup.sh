@@ -30,6 +30,16 @@ running() {
   pgrep -af "guanlan(\.cli)?( .*)? ($1)( |\$)" || [ $? -eq 1 ] || die "pgrep 出错，无法确认观澜服务是否在运行。"
 }
 
+# 观澜被强杀后，它起的 Agent 在另一个会话里，可能还活着、还在写库，而库锁已随观澜释放。
+# 给了 $1 就只列工作目录是它的。只读问答（MCP 的 ask）不算。
+writers() {
+  local pids pid
+  pids=$(pgrep -f 'agentao run .*--permission-mode workspace-write') || [ $? -eq 1 ] || die "pgrep 出错，无法确认有没有残留的 Agent。"
+  for pid in $pids; do
+    if [ -z "${1:-}" ] || [ "$(readlink "/proc/$pid/cwd" 2>/dev/null)" = "$1" ]; then echo "$pid agentao run"; fi
+  done
+}
+
 home_of() {
   local home
   home=$(getent passwd "$1" | cut -d: -f6)
@@ -74,6 +84,8 @@ backup() {
   as_owner touch "$kb/.guanlan.lock"
   exec 9<"$kb/.guanlan.lock"
   flock -n 9 || die "知识库正在被写入（入库等），请等它结束后再备份。"
+  busy=$(writers "$kb") # 拿到锁之后再查：此时还在写这个库的只可能是残留的
+  [ -z "$busy" ] || die "有残留的 Agent 还在写这个知识库，请先结束它们再备份："$'\n'"$busy"
 
   name=$(basename "$kb")
   final=$dest/$name-$(date +%Y%m%dT%H%M%S)
@@ -90,6 +102,8 @@ backup() {
   as_owner tar -C "$kb" --anchored --exclude=./.env --exclude=./.guanlan.lock -czf - . >"$tmp/kb.tar.gz"
   if [ -d "$jobs_home/$key" ]; then
     as_owner tar -C "$jobs_home/$key" -czf - . >"$tmp/jobs.tar.gz"
+  else
+    echo "没有找到前像（$jobs_home/$key），只备份知识库。没用过 Web 后台任务时属正常；服务设了 GUANLAN_JOBS_HOME 的话，请加 --jobs-home 重新备份。" >&2
   fi
   printf 'format=1\nkb=%s\nowner=%s\njobs_key=%s\n' "$kb" "$owner" "$key" >"$tmp/manifest"
   (cd "$tmp" && sha256sum -- * >SHA256SUMS)
@@ -118,7 +132,7 @@ restore() {
   jobs=$jobs_home/$key
 
   if [ -z "$ignore_running" ]; then
-    busy=$(running 'web|im|mcp|import|ingest|query|heal|audit|convert|reindex|remove|repair|trash|gc|graph')
+    busy=$(running 'web|im|mcp|import|ingest|query|heal|audit|convert|reindex|remove|repair|trash|gc|graph'; writers)
     [ -z "$busy" ] || die "请先停掉这些观澜进程再恢复："$'\n'"$busy"
   fi
   # 只恢复到原路径：前像按路径找，换了路径，中断的 Web 任务就不能回滚。
@@ -130,9 +144,15 @@ restore() {
   as_owner test -x "$parent" || die "$parent 不存在，或 $owner 进不去；请先照部署指南建好目录。"
   staged=$kb.restoring
   [ ! -e "$staged" ] || die "$staged 已存在，可能是上次没恢复完留下的；确认后删掉再试。"
+  # 上级目录归属主所有，属主能把 $staged 换成链接：root 只建空目录，内容由属主自己解包。
   mkdir "$staged"
-  tar -C "$staged" -xzpf "$src/kb.tar.gz"
-  chown -hR "$owner:" "$staged"
+  chown -h "$owner:" "$staged"
+  as_owner tar -C "$staged" -xzpf - <"$src/kb.tar.gz"
+  # 服务都停着，原执行进程不可能还在；清掉它的进程号，免得本机恰好有同号进程，Web 就一直当任务还在执行。
+  if [ -d "$staged/workspace/jobs" ]; then
+    as_owner find "$staged/workspace/jobs" -maxdepth 1 -type f -name '*.json' \
+      -exec sed -i 's/^  "owner_pid": [0-9][0-9]*/  "owner_pid": null/' {} +
+  fi
   if [ -f "$src/jobs.tar.gz" ]; then
     as_owner mkdir -p "$jobs"
     as_owner tar -C "$jobs" -xzpf - <"$src/jobs.tar.gz"

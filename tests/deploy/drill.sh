@@ -43,7 +43,8 @@ healthy() { [ "$(code http://127.0.0.1:8766/healthz)" = "$1" ]; }
 background() { # 单元名 库 命令…：像指南那样用 systemd-run 在后台跑
   local unit=$1 kb=$2
   shift 2
-  sudo systemd-run --quiet --unit="$unit" --uid=guanlan --gid=guanlan --setenv="$RUN_PATH" \
+  # KillMode=process：主进程被杀后 systemd 不清理其余进程，才能演练残留的 Agent
+  sudo systemd-run --quiet --unit="$unit" -p KillMode=process --uid=guanlan --gid=guanlan --setenv="$RUN_PATH" \
     --working-directory=$HOME_DIR "$BIN/guanlan" -C "$kb" "$@"
 }
 on_exit() {
@@ -93,6 +94,9 @@ wait_for "写出了页面" sudo test -f $WEB_KB/wiki/sources/网页资料.md
 refuses "Web 运行时备份" "请先停掉这些服务" script backup $WEB_KB $BACKUPS
 sudo systemctl kill -s KILL guanlan-web
 wait_for "Web 已被杀" bash -c '! systemctl is-active -q guanlan-web'
+# 模拟恢复后的机器上恰好有同号进程：改成必然存在的 1 号
+sudo find $WEB_KB/workspace/jobs -name '*.json' -exec sed -i 's/"owner_pid": [0-9]*/"owner_pid": 1/' {} +
+sudo grep -q '"owner_pid": 1,' "$WEB_KB/workspace/jobs/$task.json" || fail "没改到任务记录里的进程号"
 script backup $WEB_KB $BACKUPS
 
 step "导入中途强杀"
@@ -104,8 +108,11 @@ echo 演练-02 >$STATE/hold
 background guanlan-import $KB import $HOME_DIR/src --yes
 wait_for "第二篇写出了页面" sudo test -f $KB/wiki/sources/演练-02-检修.md
 refuses "入库时备份" "正在被写入" script backup $KB $BACKUPS
-sudo systemctl kill -s KILL guanlan-import
+sudo kill -KILL "$(systemctl show -p MainPID --value guanlan-import)"
 wait_for "导入已被杀" bash -c '! systemctl is-active -q guanlan-import'
+refuses "有残留 Agent 时备份" "有残留的 Agent" script backup $KB $BACKUPS
+sudo systemctl kill -s KILL guanlan-import
+wait_for "残留的 Agent 已结束" bash -c '! pgrep -f "agentao ru[n]"'
 
 step "备份（MCP 照常运行）"
 script backup $KB $BACKUPS

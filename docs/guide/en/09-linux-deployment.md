@@ -17,6 +17,7 @@ The two files used here are in the repo's [`deploy/`](https://github.com/jin-bo/
 | `/var/lib/guanlan` | Home of the service user | See below |
 | └ `.guanlan/jobs/` | Preimages used to roll back Web tasks | **Yes**, only this KB's part |
 | └ `.guanlan/im/` | IM login credentials and state | Not by the script; if you use IM keep it separately, or log in again |
+| └ `.guanlan/USER.md` | Asker profile | Not by the script; if you wrote one, copy it yourself |
 | └ `.agentao/` | Skills, logs | No, skills reinstall themselves; back up skills you edited |
 
 ## Install
@@ -72,7 +73,8 @@ sudo systemd-run --unit=guanlan-import --uid=guanlan --gid=guanlan \
 journalctl -u guanlan-import -f                      # progress
 gl -C /srv/guanlan/kb import --status                # task state
 
-# Pause: stop after the current document. Signal the main process only; `systemctl stop` aborts the current document
+# Pause: stop after the current document. Signal the main process only; `systemctl stop` aborts the current document.
+# Only once ingesting has started: during parsing or splitting this abandons the whole task and you must import again
 sudo kill -INT "$(systemctl show -p MainPID --value guanlan-import)"
 ```
 

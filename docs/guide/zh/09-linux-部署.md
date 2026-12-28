@@ -17,6 +17,7 @@
 | `/var/lib/guanlan` | 服务用户的主目录 | 见下 |
 | └ `.guanlan/jobs/` | Web 任务回滚用的前像 | **是**,只备本库那份 |
 | └ `.guanlan/im/` | IM 登录凭据与状态 | 脚本不备;用 IM 的话单独保管,丢了重新登录 |
+| └ `.guanlan/USER.md` | 提问者画像 | 脚本不备;写过的话自己另存 |
 | └ `.agentao/` | 技能、日志 | 否,技能会自动重装;自己改过的技能另行备份 |
 
 ## 安装
@@ -72,7 +73,8 @@ sudo systemd-run --unit=guanlan-import --uid=guanlan --gid=guanlan \
 journalctl -u guanlan-import -f                      # 看进度
 gl -C /srv/guanlan/kb import --status                # 看任务
 
-# 暂停:入完当前这篇就停。信号只发给主进程;`systemctl stop` 会立即中止当前这篇
+# 暂停:入完当前这篇就停。信号只发给主进程;`systemctl stop` 会立即中止当前这篇。
+# 只在已开始入库后用:还在解析、拆分时会放弃整个任务,要重新导入
 sudo kill -INT "$(systemctl show -p MainPID --value guanlan-import)"
 ```
 
