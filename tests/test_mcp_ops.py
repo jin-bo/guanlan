@@ -121,7 +121,11 @@ def test_unexpected_error_logs_class_not_text(kbs, logged, caplog, monkeypatch):
         raise RuntimeError(LEAK)
 
     monkeypatch.setattr(mcp_tools, "run_lint", boom)
-    assert _call(build_mcp(kbs), "lint", {"kb_id": "甲"}).is_error
+    result = _call(build_mcp(kbs), "lint", {"kb_id": "甲"})
+    assert result.is_error
+    # 返回给调用方的消息同样不带原文：里面可能有服务器绝对路径（#337）
+    text = result.content[0].text
+    assert LEAK not in text and "lint 失败：内部错误（RuntimeError）" in text
     assert logged() == [("WARNING", "工具失败 tool=lint kb=甲 kind=internal detail=RuntimeError")]
     assert LEAK not in caplog.text
 

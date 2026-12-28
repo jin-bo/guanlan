@@ -1,7 +1,7 @@
 """知识库根的前置校验（P2，见 docs/P2-最小闭环.md §6）。
 
-`require_kb_root` 是 ingest/query/check 共用的单一前置校验 helper：**只查文件存在性**，
-不做自动发现、不做修复。失败抛 `GuanlanError(EXIT_USAGE)` 并提示 `guanlan init`。
+`require_kb_root` 是 ingest/query/check 共用的单一前置校验 helper：只查必需项在不在、
+`wiki/` 是不是链接，不做自动发现、不做修复。失败抛 `GuanlanError(EXIT_USAGE)`。
 """
 
 from __future__ import annotations
@@ -51,7 +51,7 @@ def require_kb_root(root: str | Path, *, writable: bool) -> Path:
             AGENTAO.md、SCHEMA.md 齐全；只读路径（query / check）传 False，仅要求 wiki/。
 
     Raises:
-        GuanlanError: 任一必需项缺失，`exit_code == EXIT_USAGE`。
+        GuanlanError: 任一必需项缺失，或 `wiki/` 本身是链接，`exit_code == EXIT_USAGE`。
     """
     root = Path(root).expanduser().resolve()
     required = _WRITABLE_REQUIRED if writable else _READONLY_REQUIRED
@@ -67,4 +67,22 @@ def require_kb_root(root: str | Path, *, writable: bool) -> Path:
             "先运行 `guanlan init` 生成模板。",
             exit_code=EXIT_USAGE,
         )
+    _reject_linked_wiki(root)
     return root
+
+
+def _reject_linked_wiki(root: Path) -> None:
+    """`wiki/` 本身不能是链接（#337）：检索、读页、嵌图的路径会对不上，Agentao 也拒绝往工作目录之外写。
+
+    比较解析后的路径而不用 `is_symlink()`，这样 Windows 的目录联接也认得出。`root` 须已 resolve，故整个
+    库目录经链接进入不受影响；`raw/` 是链接仍然支持。
+    """
+    wiki = root / "wiki"
+    target = wiki.resolve()
+    if target != wiki:
+        raise GuanlanError(
+            f"不支持 wiki/ 单独链接到别处：{wiki} → {target}。"
+            "请删掉这个链接，把目标目录移回来作为 wiki/；"
+            "想把库放到别的磁盘，请移动整个知识库目录（可以给整个库目录建链接）。",
+            exit_code=EXIT_USAGE,
+        )

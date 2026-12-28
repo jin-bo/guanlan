@@ -146,7 +146,7 @@ def test_search_unexpected_error_only_fails_that_kb(kbs, monkeypatch):
     monkeypatch.setattr(mcp_tools.CorpusCache, "search", flaky)
     out = _call(build_mcp(kbs), "search", {"query": "管理办法"}).structured_content
     assert {h["kb_id"] for h in out["results"]} == {"制度"}
-    assert out["failed"] == [{"kb_id": "标准", "error": "search 失败：坏了"}]
+    assert out["failed"] == [{"kb_id": "标准", "error": "search 失败：内部错误（RuntimeError）。"}]
 
 
 @pytest.mark.parametrize("tool", ["read_page", "list_pages", "graph", "health", "lint"])

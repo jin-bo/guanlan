@@ -90,7 +90,7 @@ def guard(name: str) -> Callable[[_F], _F]:
     SDK 的 lowlevel `call_tool` handler 把 `ToolError`（及任何异常）转成 MCP in-band tool error
     （wire `isError=True`）返回调用方、server 不崩、stdio 帧不破（已核对 SDK 2.0.0：消息前缀
     `Error executing tool <name>: …` 与 v1 逐字同）。这层总壳只为给出
-    **受控的中文消息**（不泄漏 traceback 到通道）、并显式兑现决策P4.10-16；`search` 的 limit/query
+    **受控的中文消息**（不泄漏 traceback 到通道；意外异常的原文可能带服务器绝对路径，只给异常类型，#337）、并显式兑现决策P4.10-16；`search` 的 limit/query
     坏类型防御（决策P4.10-12）是它之内的细化、不替代它。
     """
 
@@ -102,7 +102,8 @@ def guard(name: str) -> Callable[[_F], _F]:
             except ToolError:
                 raise  # 已是受控错误，原样上抛（避免二次包裹）。
             except Exception as exc:  # noqa: BLE001 — 总壳刻意吞一切，转 in-band
-                raise ToolFault(f"{name} 失败：{exc}", "internal", type(exc).__name__) from exc
+                kind = type(exc).__name__
+                raise ToolFault(f"{name} 失败：内部错误（{kind}）。", "internal", kind) from exc
 
         return wrapper  # type: ignore[return-value]
 
@@ -251,7 +252,7 @@ def _live_kb(kb_id: str, root: Path) -> Path:
         raise ToolFault(f"知识库 {kb_id} 当前读不到（缺 wiki/ 目录）。", "kb_unavailable") from None
     except OSError as exc:
         raise ToolFault(
-            f"知识库 {kb_id} 当前读不到（{exc.strerror or exc}）。", "kb_unavailable", type(exc).__name__
+            f"知识库 {kb_id} 当前读不到（{exc.strerror or type(exc).__name__}）。", "kb_unavailable", type(exc).__name__
         ) from exc
     return root
 

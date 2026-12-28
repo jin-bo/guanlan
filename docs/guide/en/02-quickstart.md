@@ -28,6 +28,8 @@ my-wiki/
 
 > **`-C` selects the KB root**: except for `init`, run every command as `guanlan -C my-wiki <command>` (or `cd my-wiki` first and drop `-C`).
 
+> **Keeping the KB on another disk**: move the whole knowledge base directory (a symlink to it is fine). Linking only `wiki/` elsewhere is not supported; commands refuse to run.
+
 ### 1.1 Updating `SCHEMA.md` with LLM help
 
 `SCHEMA.md` is the human-facing convention file for this knowledge base: domain boundaries, page-type usage, custom rules, and evolving organizational assumptions. It is not a machine-parsed API schema. After the KB has grown for a while, use an LLM to analyze the current state and update `SCHEMA.md` when scope, tags, naming, section structure, or organizational assumptions have changed.
