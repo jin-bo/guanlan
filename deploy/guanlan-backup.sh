@@ -30,24 +30,26 @@ running() {
   pgrep -af "guanlan(\.cli)?( .*)? ($1)( |\$)" || [ $? -eq 1 ] || die "pgrep 出错，无法确认观澜服务是否在运行。"
 }
 
-# 会写库的 Agent，不分是哪个库的（恢复时库目录可能已被移走，按工作目录认不出）。
+# 会写库的 Agent 及其子孙进程。观澜被强杀后，它们在另一个会话里可能还活着、还在写，而库锁已随观澜释放。
+# 子孙进程靠继承来的写入令牌认（guanlan/kblock.py），换了目录、换了用户也认得出。
+# 不分是哪个库的：令牌看不出库；强杀后只要再取过锁，锁文件里的令牌也没了，无从比对。
 running_agents() {
+  local env pid
   pgrep -af 'agentao run .*--permission-mode workspace-write' || [ $? -eq 1 ] || die "pgrep 出错，无法确认有没有残留的 Agent。"
+  for env in /proc/[0-9]*/environ; do
+    grep -qzxE 'GUANLAN_KB_LOCK_TOKEN=.+' "$env" 2>/dev/null || continue
+    pid=${env//[!0-9]/}
+    printf '%s %.120s\n' "$pid" "$(tr '\0' ' ' 2>/dev/null <"/proc/$pid/cmdline")"
+  done
 }
 
-# 观澜被强杀后，它起的 Agent（以及 Agent 起的 shell）在另一个会话里，可能还活着、还在写库，而库锁已随观澜释放。
-# 据此列出属主名下的这类进程：工作目录在库里；或已换到别处，但环境里还带着那次写入的锁令牌
-# （观澜被强杀时，令牌留在锁文件里，见 guanlan/kblock.py）。只读问答和 MCP 服务不算，
+# 属主名下、工作目录在库 $1 里的进程：没带令牌的残留也能认出。只读问答和 MCP 服务不算，
 # 它们起的子进程（如库里配的外部 MCP server，工作目录也是库）也不算，所以要沿父进程往上看。
-writers() {
-  local pids pid cmd up token
-  token=$(sed -n 's/.*"token": "\([0-9a-f]\{1,\}\)".*/\1/p' "$1/.guanlan.lock")
+inside() {
+  local pids pid cmd up
   pids=$(pgrep -u "$owner") || [ $? -eq 1 ] || die "pgrep 出错，无法确认有没有残留的 Agent。"
   for pid in $pids; do
-    case $(readlink "/proc/$pid/cwd" 2>/dev/null)/ in
-      "$1"/*) ;;
-      *) if [ -z "$token" ] || ! grep -qzFx "GUANLAN_KB_LOCK_TOKEN=$token" "/proc/$pid/environ" 2>/dev/null; then continue; fi ;;
-    esac
+    case $(readlink "/proc/$pid/cwd" 2>/dev/null)/ in "$1"/*) ;; *) continue ;; esac
     cmd=$(tr '\0' ' ' 2>/dev/null <"/proc/$pid/cmdline") || continue # 刚退出
     up=$pid
     while [ "${up:-0}" -gt 1 ]; do
@@ -106,8 +108,8 @@ backup() {
   [ -e "$kb/.guanlan.lock" ] || as_owner touch "$kb/.guanlan.lock"
   exec 9<"$kb/.guanlan.lock"
   flock -n 9 || die "知识库正在被写入（入库等），请等它结束后再备份。"
-  busy=$(writers "$kb") # 拿到锁之后再查：入库与 Web 都已排除，剩下的只会是残留的
-  [ -z "$busy" ] || die "这些进程可能是残留的 Agent，还在写知识库。请先结束它们（只是停在库目录里的终端，离开该目录即可）再备份："$'\n'"$busy"
+  busy=$(running_agents; inside "$kb") # 拿到锁之后再查：本库的入库与 Web 都已排除
+  [ -z "$busy" ] || die "这些进程可能是残留的 Agent，还在写知识库。如果是别的库正在入库，请等它结束；如果只是停在库目录里的终端，离开该目录即可；否则先结束它们再备份："$'\n'"$busy"
 
   name=$(basename "$kb")
   final=$dest/$name-$(date +%Y%m%dT%H%M%S)

@@ -101,12 +101,14 @@ sudo grep -q '"owner_pid": 1,' "$WEB_KB/workspace/jobs/$task.json" || fail "没�
 sudo systemd-run --quiet --unit=guanlan-leftover -p Type=exec --uid=guanlan --gid=guanlan --working-directory=$WEB_KB sleep 600
 refuses "Agent 的子进程还在时备份" "可能是残留的 Agent" script backup $WEB_KB $BACKUPS
 sudo systemctl stop guanlan-leftover
-# 子进程换了工作目录：靠它继承的锁令牌认出来
-token=$(sudo cat $WEB_KB/.guanlan.lock | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')
-sudo systemd-run --quiet --unit=guanlan-moved -p Type=exec --uid=guanlan --gid=guanlan --working-directory=/ \
-  --setenv=GUANLAN_KB_LOCK_TOKEN="$token" sleep 600
-refuses "Agent 的子进程换了目录时备份" "可能是残留的 Agent" script backup $WEB_KB $BACKUPS
-sudo systemctl stop guanlan-moved
+# 子进程换了工作目录：靠它继承的写入令牌认出来，哪怕锁文件里的令牌已被后来的命令清掉，哪怕是 root 跑的
+as $BIN/guanlan -C $WEB_KB reindex >/dev/null
+for user in guanlan root; do
+  sudo systemd-run --quiet --unit=guanlan-moved-$user -p Type=exec --uid=$user --working-directory=/ \
+    --setenv=GUANLAN_KB_LOCK_TOKEN=0123456789abcdef sleep 600
+  refuses "$user 的残留子进程换了目录时备份" "可能是残留的 Agent" script backup $WEB_KB $BACKUPS
+  sudo systemctl stop guanlan-moved-$user
+done
 # root 跑过观澜会留下属主只读的锁文件，不该挡住备份
 sudo chown root:root $WEB_KB/.guanlan.lock
 sudo chmod 644 $WEB_KB/.guanlan.lock
@@ -149,6 +151,10 @@ step "清空，再恢复"
 refuses "MCP 运行时恢复" "请先停掉这些观澜进程" script restore "$backup"
 sudo systemctl stop guanlan-mcp
 expect "正常停服不算失败" "$(systemctl is-failed guanlan-mcp || true)" inactive
+sudo systemd-run --quiet --unit=guanlan-moved -p Type=exec --uid=guanlan --working-directory=/ \
+  --setenv=GUANLAN_KB_LOCK_TOKEN=0123456789abcdef sleep 600
+refuses "Agent 的子进程还在时恢复" "请先停掉这些观澜进程" script restore "$backup"
+sudo systemctl stop guanlan-moved
 refuses "库还在时恢复" "本脚本不覆盖" script restore "$backup"
 sudo rm -rf $KB $WEB_KB
 sudo cp -r "$backup" $BACKUPS/bad

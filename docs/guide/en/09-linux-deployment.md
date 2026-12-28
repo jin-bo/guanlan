@@ -105,7 +105,7 @@ sudo systemctl start guanlan-web guanlan-im
 ```
 
 - **Why stop the Web host**: it also updates task records outside the write lock, so a backup taken while it runs may hold a KB and task state that don't match. The script refuses if it finds a Web or IM host running.
-- The script holds the write lock during the backup. It refuses while an import is running; to back up now, pause the import first, see "Import". Don't start the Web host during a backup.
+- The script holds the write lock during the backup. It refuses while an import is running; to back up now, pause the import first, see "Import". It also refuses while another KB on the same machine is importing. Don't start the Web host during a backup.
 - Each backup is one directory with checksums. It appears under its final name only once it is complete.
 - If `raw/`, `wiki/` or anything else is a symlink to outside the KB, the script refuses: the archive would hold the link but not its content.
 - A backup contains conversations, logs and all documents. If the KB configures external MCP servers, it also contains the keys in `.agentao/mcp.json`. **Store it as sensitive data**, and copy it to another machine.
