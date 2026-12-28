@@ -18,6 +18,7 @@
 8. [IM 宿主（微信 / 飞书）](zh/08-im-宿主.md) — `guanlan im` / `im-login` / `im-identify`
 9. [Linux 部署与备份恢复](zh/09-linux-部署.md) — systemd 常驻 MCP、停写备份、恢复与续跑
 10. [Windows 安装与使用](zh/10-windows-安装.md) — PowerShell + uv、路径与编码、升级、常见问题
+11. [外部应用接入](zh/11-外部应用接入.md) — 用 `guanlan import` 提交文件、查结果、续跑
 
 ## English
 
@@ -31,3 +32,4 @@
 8. [IM host (WeChat / Feishu)](en/08-im-host.md) — `guanlan im` / `im-login` / `im-identify`
 9. [Linux deployment, backup and restore](en/09-linux-deployment.md) — MCP under systemd, backup, restore and resume
 10. [Windows](en/10-windows-installation.md) — PowerShell + uv, paths and encoding, upgrade, troubleshooting
+11. [Integrating an application](en/11-app-integration.md) — submit files, read results and resume with `guanlan import`

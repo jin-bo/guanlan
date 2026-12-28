@@ -126,7 +126,8 @@ def plan_gc(root: Path) -> GcPlan:
                 protected |= _footprint(t)
         seen: set[str] = set()
         for t in tasks:
-            if t.get("state") != "done":
+            # 没有 items 的已完成任务 = 原件全部已入库、什么都没解析（P4.40 §3）：同名产物不是它的
+            if t.get("state") != "done" or not t.get("items"):
                 continue
             for rel in sorted(_footprint(t)):
                 if rel in seen:

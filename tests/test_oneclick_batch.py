@@ -116,9 +116,12 @@ def test_scan_keeps_supported_files_and_explains_skips(tmp_path: Path):
     (d / "sub").mkdir()
     (d / "sub" / "deep.md").write_bytes(b"x")
     (d / "link.md").symlink_to(d / "b.md")
-    files, skipped = scan_dir(d)
+    files, ignored = scan_dir(d)
     assert [p.name for p in files] == ["a.PDF", "b.md", "c.docx"]  # 码位排序；扩展名不分大小写
-    joined = "\n".join(skipped)
+    joined = "\n".join(x["note"] for x in ignored)
+    assert {(x["name"], x["kind"]) for x in ignored} == {
+        ("notes.txt", "unsupported"), ("empty.md", "empty"), ("sub/", "directory"), ("link.md", "symlink")
+    }
     for frag in ("notes.txt（不支持的格式）", "empty.md（空文件）", "sub/（子目录，不递归）", "link.md（符号链接"):
         assert frag in joined
     assert ".hidden" not in joined and "source.json" not in joined and "DS_Store" not in joined  # 隐藏文件静默跳过
@@ -131,8 +134,8 @@ def test_scan_markdown_suffix_is_not_collected(tmp_path: Path):
     d.mkdir()
     (d / "a.md").write_bytes(b"x")
     (d / "b.markdown").write_bytes(b"x")
-    files, skipped = scan_dir(d)
-    assert [p.name for p in files] == ["a.md"] and any("b.markdown" in s for s in skipped)
+    files, ignored = scan_dir(d)
+    assert [p.name for p in files] == ["a.md"] and [x["name"] for x in ignored] == ["b.markdown"]
 
 
 def test_scan_rejects_empty_and_oversized(tmp_path: Path, monkeypatch):
@@ -623,10 +626,14 @@ def test_ingested_docs_are_skipped_before_parsing(kb: Path, batch_dir: Path, mon
     assert task["precheck"]["status"] == "ok"
 
 
-def test_all_ingested_is_refused_without_task(kb: Path, batch_dir: Path):
+def _assert_nothing_to_import(task: dict) -> None:
+    """全部已入库：任务直接完成，没有原件也没有篇目（P4.40 §3）。"""
+    assert task["state"] == "done" and task["docs"] == [] and task["items"] == [] and task["duplicates"]
+
+
+def test_all_ingested_finishes_without_parsing(kb: Path, batch_dir: Path):
     _confirm(kb, _prep(kb, batch_dir), FakeIngest())
-    with pytest.raises(OneClickError, match="都已入库"):
-        _prep(kb, batch_dir)
+    _assert_nothing_to_import(_prep(kb, batch_dir))
     assert active_task(kb) is None
 
 
@@ -673,8 +680,7 @@ def test_skipped_part_ingested_later_counts_as_done(kb: Path, batch_dir: Path):
     _confirm(kb, task, FakeIngest(fail={part}))
     _resume(kb, task, FakeIngest(), skip_failed=True)
     assert FakeIngest()(part, kb) == EXIT_OK  # 补入
-    with pytest.raises(OneClickError, match="都已入库"):
-        _prep(kb, batch_dir)
+    _assert_nothing_to_import(_prep(kb, batch_dir))
 
 
 def test_missing_image_is_not_a_duplicate(kb: Path, tmp_path: Path):
@@ -685,8 +691,7 @@ def test_missing_image_is_not_a_duplicate(kb: Path, tmp_path: Path):
     (d / "图文.md").write_text(_short("图文") + "\n![图](img/a.png)\n", encoding="utf-8")
     _, task = _confirm(kb, _prep(kb, d), FakeIngest())
     (img,) = task["items"][0]["images"]
-    with pytest.raises(OneClickError, match="都已入库"):
-        _prep(kb, d)
+    _assert_nothing_to_import(_prep(kb, d))
     (kb / img).unlink()
     assert [x["sample"] for x in _prep(kb, d)["docs"]] == ["图文"]
 
