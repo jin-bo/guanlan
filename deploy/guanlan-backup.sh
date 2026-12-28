@@ -30,13 +30,21 @@ running() {
   pgrep -af "guanlan(\.cli)?( .*)? ($1)( |\$)" || [ $? -eq 1 ] || die "pgrep 出错，无法确认观澜服务是否在运行。"
 }
 
-# 观澜被强杀后，它起的 Agent 在另一个会话里，可能还活着、还在写库，而库锁已随观澜释放。
-# 给了 $1 就只列工作目录是它的。只读问答（MCP 的 ask）不算。
+# 会写库的 Agent，不分是哪个库的（恢复时库目录可能已被移走，按工作目录认不出）。
+running_agents() {
+  pgrep -af 'agentao run .*--permission-mode workspace-write' || [ $? -eq 1 ] || die "pgrep 出错，无法确认有没有残留的 Agent。"
+}
+
+# 观澜被强杀后，它起的 Agent（以及 Agent 起的 shell）在另一个会话里，可能还活着、还在写库，而库锁已随观澜释放。
+# 它们的工作目录都在库里，据此列出属主名下的这类进程；只读问答和 MCP 服务不算。
 writers() {
-  local pids pid
-  pids=$(pgrep -f 'agentao run .*--permission-mode workspace-write') || [ $? -eq 1 ] || die "pgrep 出错，无法确认有没有残留的 Agent。"
+  local pids pid cmd
+  pids=$(pgrep -u "$owner") || [ $? -eq 1 ] || die "pgrep 出错，无法确认有没有残留的 Agent。"
   for pid in $pids; do
-    if [ -z "${1:-}" ] || [ "$(readlink "/proc/$pid/cwd" 2>/dev/null)" = "$1" ]; then echo "$pid agentao run"; fi
+    case $(readlink "/proc/$pid/cwd" 2>/dev/null)/ in "$1"/*) ;; *) continue ;; esac
+    cmd=$(tr '\0' ' ' 2>/dev/null <"/proc/$pid/cmdline") || continue # 刚退出
+    case $cmd in *'--permission-mode read-only'* | *guanlan*' mcp '*) continue ;; esac
+    printf '%s %.120s\n' "$pid" "$cmd"
   done
 }
 
@@ -84,8 +92,8 @@ backup() {
   as_owner touch "$kb/.guanlan.lock"
   exec 9<"$kb/.guanlan.lock"
   flock -n 9 || die "知识库正在被写入（入库等），请等它结束后再备份。"
-  busy=$(writers "$kb") # 拿到锁之后再查：此时还在写这个库的只可能是残留的
-  [ -z "$busy" ] || die "有残留的 Agent 还在写这个知识库，请先结束它们再备份："$'\n'"$busy"
+  busy=$(writers "$kb") # 拿到锁之后再查：入库与 Web 都已排除，剩下的只会是残留的
+  [ -z "$busy" ] || die "这些进程的工作目录在知识库里，可能是残留的 Agent 还在写。请先结束它们（是终端就先离开该目录）再备份："$'\n'"$busy"
 
   name=$(basename "$kb")
   final=$dest/$name-$(date +%Y%m%dT%H%M%S)
@@ -99,9 +107,10 @@ backup() {
   [ -n "$jobs_home" ] || jobs_home=$(home_of "$owner")/.guanlan/jobs
 
   # 备份途中有文件变动时 tar 返回非零，整次备份作废。
-  as_owner tar -C "$kb" --anchored --exclude=./.env --exclude=./.guanlan.lock -czf - . >"$tmp/kb.tar.gz"
+  # posix 格式才存得下纳秒级修改时间：网址导入的出处按它认文件，GNU tar 的默认格式只存到秒。
+  as_owner tar --format=posix -C "$kb" --anchored --exclude=./.env --exclude=./.guanlan.lock -czf - . >"$tmp/kb.tar.gz"
   if [ -d "$jobs_home/$key" ]; then
-    as_owner tar -C "$jobs_home/$key" -czf - . >"$tmp/jobs.tar.gz"
+    as_owner tar --format=posix -C "$jobs_home/$key" -czf - . >"$tmp/jobs.tar.gz"
   else
     echo "没有找到前像（$jobs_home/$key），只备份知识库。没用过 Web 后台任务时属正常；服务设了 GUANLAN_JOBS_HOME 的话，请加 --jobs-home 重新备份。" >&2
   fi
@@ -132,7 +141,7 @@ restore() {
   jobs=$jobs_home/$key
 
   if [ -z "$ignore_running" ]; then
-    busy=$(running 'web|im|mcp|import|ingest|query|heal|audit|convert|reindex|remove|repair|trash|gc|graph'; writers)
+    busy=$(running 'web|im|mcp|import|ingest|query|heal|audit|convert|reindex|remove|repair|trash|gc|graph'; running_agents)
     [ -z "$busy" ] || die "请先停掉这些观澜进程再恢复："$'\n'"$busy"
   fi
   # 只恢复到原路径：前像按路径找，换了路径，中断的 Web 任务就不能回滚。

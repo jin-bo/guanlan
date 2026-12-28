@@ -97,6 +97,10 @@ wait_for "Web 已被杀" bash -c '! systemctl is-active -q guanlan-web'
 # 模拟恢复后的机器上恰好有同号进程：改成必然存在的 1 号
 sudo find $WEB_KB/workspace/jobs -name '*.json' -exec sed -i 's/"owner_pid": [0-9]*/"owner_pid": 1/' {} +
 sudo grep -q '"owner_pid": 1,' "$WEB_KB/workspace/jobs/$task.json" || fail "没改到任务记录里的进程号"
+# Agent 主进程已退出、它起的子进程还在：命令行里已没有 agentao
+sudo systemd-run --quiet --unit=guanlan-leftover -p Type=exec --uid=guanlan --gid=guanlan --working-directory=$WEB_KB sleep 600
+refuses "Agent 的子进程还在时备份" "可能是残留的 Agent" script backup $WEB_KB $BACKUPS
+sudo systemctl stop guanlan-leftover
 script backup $WEB_KB $BACKUPS
 
 step "导入中途强杀"
@@ -110,11 +114,13 @@ wait_for "第二篇写出了页面" sudo test -f $KB/wiki/sources/演练-02-检�
 refuses "入库时备份" "正在被写入" script backup $KB $BACKUPS
 sudo kill -KILL "$(systemctl show -p MainPID --value guanlan-import)"
 wait_for "导入已被杀" bash -c '! systemctl is-active -q guanlan-import'
-refuses "有残留 Agent 时备份" "有残留的 Agent" script backup $KB $BACKUPS
+refuses "有残留 Agent 时备份" "可能是残留的 Agent" script backup $KB $BACKUPS
 sudo systemctl kill -s KILL guanlan-import
 wait_for "残留的 Agent 已结束" bash -c '! pgrep -f "agentao ru[n]"'
 
 step "备份（MCP 照常运行）"
+files() { sudo find $KB/raw $KB/wiki $KB/workspace -type f -printf '%p %T@ %s %m %u\n' | sort | sha256sum; }
+original=$(files)
 script backup $KB $BACKUPS
 healthy 200 || fail "备份影响了 MCP"
 backup=$(sudo bash -c "ls -d $BACKUPS/kb-*")
@@ -135,6 +141,7 @@ refuses "备份损坏" "备份已损坏" script restore $BACKUPS/bad
 sudo test ! -e $KB || fail "损坏的备份留下了内容"
 script restore "$backup"
 script restore "$web_backup"
+expect "文件的大小、权限、属主、修改时间（到纳秒）与备份前一致" "$(files)" "$original"
 for kb in $KB $WEB_KB; do sudo install -o guanlan -g guanlan -m 600 /root/kb.env "$kb/.env"; done
 
 step "续跑导入：已完成的不重复入库"
