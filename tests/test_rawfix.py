@@ -156,6 +156,82 @@ def test_plan_citation_forms(kb):
     assert "```\n[[b]]:2\n```" in text
 
 
+# 40 行正文，新版在最前面插 3 行、删掉第 20 行：旧 n → n+3（n<20）、n+2（n>20）
+LONG_OLD = "\n".join(f"第{i}段的正文内容" if i != 30 else "" for i in range(1, 41)) + "\n"
+LONG_NEW = "新增甲\n新增乙\n新增丙\n" + "".join(s + "\n" for i, s in enumerate(LONG_OLD.split("\n")[:-1], 1) if i != 20)
+
+
+@pytest.fixture
+def longkb(tmp_path):
+    root = _kb(tmp_path / "kb")
+    _raw(root, "raw/c.md", LONG_OLD)
+    _raw(root, "raw/b.md", OLD_B)
+    _source(root, "b", "raw/b.md")
+    return root, _from(tmp_path / "kb", {"c.md": LONG_NEW})
+
+
+def _body_after(root, src, body):
+    p = _source(root, "c", "raw/c.md", body=body)
+    plan = plan_rawfix(root, src)
+    text = plan.page_texts.get("wiki/sources/c.md", p.read_text(encoding="utf-8"))
+    return text.rstrip("\n").rsplit("\n", 1)[-1], [(c.old, c.new, c.status) for c in plan.cites]
+
+
+@pytest.mark.parametrize(
+    "old, new",
+    [
+        ("见 L12。", "见 L15。"),
+        ("（raw L12–L14、L25）", "（raw L15–L17、L27）"),
+        ("（L12-14）", "（L15-17）"),
+        ("（raw 第 12 行）", "（raw 第 15 行）"),
+        ("（第 11–13、25 行）", "（第 14–16、27 行）"),
+        ("（L28–L30）", "（L30–L31）"),  # 端点 30 是空行：收到 29
+        ("（L30）", "（L32）"),  # 没改动段里的空行照样对得上
+        ("（L19–L20）", "（L22）"),  # 缩成一行
+        ("（:12，L12）", "（:15，L15）"),  # 与带冒号的写法同行
+        ("ICS 13.310、A 92（L22）", "ICS 13.310、A 92（L24）"),  # 括号里的是行号
+        ("见《分类规范.md》 L22", "见《分类规范.md》 L24"),
+    ],
+)
+def test_line_word_forms_rewritten(longkb, old, new):
+    assert _body_after(*longkb, old)[0] == new
+
+
+@pytest.mark.parametrize(
+    "body",
+    ["限值 L12=65dB", "ICS 35.030、CCS L12", "| ICS / CCS | 33.040.40 / L12 |", "中国标准分类号 L12", "本页第 12 行",
+     "引物 HL12", "第 12 行业", "`L12`"],
+)
+def test_line_word_forms_not_citations(longkb, body):
+    assert _body_after(*longkb, body) == (body, [])
+
+
+@pytest.mark.parametrize(
+    "body, statuses",
+    [
+        ("引物 L2", ["unsure"]),
+        ("表 2 第 12 行", ["unsure"]),
+        ("第 12 行第 16 列", ["unsure"]),
+        ("（第 12、20 行）", ["gone", "gone"]),  # 一个对不上，整处不改
+        ("（L20）", ["gone"]),
+        ("（L35–L99）", ["out_of_range", "out_of_range"]),
+        ("[[b]] 说法不同（L12）", ["ambiguous"]),
+    ],
+)
+def test_line_word_forms_listed_only(longkb, body, statuses):
+    text, cites = _body_after(*longkb, body)
+    assert text == body
+    assert [c[2] for c in cites] == statuses and all(c[1] is None for c in cites)
+
+
+def test_line_word_forms_on_concept_page(longkb):
+    root, src = longkb
+    _source(root, "c", "raw/c.md")
+    _concept(root, "概念", "甲（[[c]] L12）；乙（[[b]] 第 12 行）；丙（`raw/c.md` 第 13 行）")
+    text = plan_rawfix(root, src).page_texts["wiki/concepts/概念.md"]
+    assert "甲（[[c]] L15）；乙（[[b]] 第 12 行）；丙（`raw/c.md` 第 16 行）" in text
+
+
 def test_plan_multi_raw_ambiguous_and_disambiguated(kb):
     root, src = kb
     # 一张 source 页声明两份 raw：行号对两份都改了且结果不同 → 歧义；引语能在其中一份旧行里找到 → 认那份
