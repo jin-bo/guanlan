@@ -12,7 +12,8 @@ raw 对 Agent 只读，但维护者会改：上游整理规则升级后重新整
 3. **核对**：写后 `check` 违规数、`health` 建议数不增，`quotes` 逐字通过数不减、strict 不增，`audit` 漂移源
    不新增；任何一项变差 → 按前像整批还原。
 
-出处识别复用 `quotes.cite_marks`（同一套写法，`quotes` 认什么出处，这里就改什么）。
+出处识别复用 `quotes.cite_marks`（`quotes` 认什么出处，这里就改什么），另认 `quotes` 不认的几种写法：不带反引号的
+raw 路径、省略路径 `raw/…:N`、`L数字`、「第 N 行」。
 """
 
 from __future__ import annotations
@@ -71,6 +72,22 @@ _PLAIN_RAW_RE = re.compile(r"(?<![`\w/])(raw/[^\s`）)」，,；;]+?\.md)[:：](
 _ABBR_RAW_RE = re.compile(r"(?:raw/)?(?:…|\.\.\.)[:：](\d+)")
 # 行号区间的后半（`:32–63`、`:12-15`）：与前半指同一份 raw，一起改。
 _RANGE_END_RE = re.compile(r"\s*[–~～\-]\s*(\d+)")
+# `L94`、`L33–L37`：前后不得紧挨字母数字，排除 `L1=65dB`、`L-2`、`L2 级`。引物名 `L16047` 形式上分不出，靠行号越界拦下。
+_L_RE = re.compile(
+    r"(?<![A-Za-z0-9_/\-\[])(?P<body>L\d{1,6}(?:\s*[-–—~～]\s*L?\d+)?)(?![\w\-/%]|\.\d|\s*[=＝級级层])"
+)
+# 「第 94 行」「第 36–40、52 行」。
+_NTH_RE = re.compile(r"第\s?(?P<body>\d+(?:\s?[-–—~～、,，]\s?\d+)*)\s?行(?!业)")
+_NUM_SEP_RE = re.compile(r"(\d+)")
+# 「表 2 第 6 行」「第 5 行第 16 列」：表格的行，不是 raw 行号。
+_TABLE_BEFORE_RE = re.compile(r"表\s?[A-Z]?[.\d]*[^。；，,]{0,8}$")
+# 「CCS L80」是中国标准文献分类号；「本页第 44 行」指 wiki 页自己的行。都不是 raw 行号。
+_CCS_BEFORE_RE = re.compile(r"(?:CCS|分类号|\bICS\s?[\d.]+)[^（(。；;，,]{0,16}$")
+_OWN_PAGE_BEFORE_RE = re.compile(r"(?:本页|该页|旧页)[^。；;，,]{0,6}$")
+_COLUMN_AFTER_RE = re.compile(r"\s?[、与和/]?\s?第?\s?\d*\s?列")
+_LINE_MIN = 10  # 单个数字小于此数时多半不是 raw 行号（`L1`、`L2` 是引物名、声级；「第 2 行」是表格行）：只列出
+_NEAR = 60  # `L数字` / 「第 N 行」往前这么多字内出现别篇来源时，source 页里的指代不明
+_SRC_REF_RE = re.compile(r"\[\[([^\]|#]+)|(raw/[^\s`）)」，,；;]+?\.md)")
 _QUOTE_RE = re.compile(r"[「“\"]([^」”\"]{4,})[」”\"]")
 _EOL_SPLIT = re.compile(r"(\r\n|\r|\n)")
 
@@ -162,7 +179,7 @@ class CiteChange:
     raw: str  # 有歧义时是 `|` 连接的候选
     old: int
     new: int | None
-    status: str  # ok / moved / frontmatter / gone / blank / out_of_range / ambiguous
+    status: str  # ok / moved / frontmatter / gone / blank / out_of_range / ambiguous / unsure（可能不是行号）
 
 
 @dataclass(frozen=True)
@@ -274,9 +291,77 @@ def plan_rawfix(root: Path, src: Path) -> RawfixPlan:
         lines, eols = parts[0::2], parts[1::2] + [""]
         masked = _EOL_SPLIT.split(mask_code_spans(strip_html_comments(text)))[0::2]
         dirty = False
+
+        def map_span(own: str, a: int, b: int) -> tuple[tuple[int | None, str], tuple[int | None, str]]:
+            """区间 → 区间内对得上的行的首尾。不单看两个端点：端点常是空行、被删的行，或封面行（进了 frontmatter，
+            排到正文前面）。正文行优先，全在 frontmatter 才用它；对得上的非空行不到一半 → 视为已消失。"""
+            got = [mapn(own, n) for n in range(a, b + 1)]
+            if got[-1][1] == "out_of_range":
+                return (None, "out_of_range"), (None, "out_of_range")
+            text = [(v, st) for (v, st), s in zip(got, lines_of(own)[a - 1 : b]) if s.strip()]
+            hits = [(v, st) for v, st in text if v is not None]
+            if not hits or len(hits) * 2 < len(text):
+                return (None, "gone"), (None, "gone")
+            use = sorted([h for h in hits if h[1] != "frontmatter"] or hits)
+            return use[0], use[-1]
+
+        def word_cite(m: re.Match[str], line: str, ln: int, edits: list[tuple[int, int, str]]) -> None:
+            """`L数字` / 「第 N 行」：一处里的几个数字一起改；有一个对不上就整处不改，只列出。"""
+            pos, body_s = m.start(), m.group("body")
+            parts = _NUM_SEP_RE.split(body_s)  # 奇数位是数字，偶数位是分隔
+            olds = [int(x) for x in parts[1::2]]
+            is_range = [any(c in "-–—~～" for c in sep) for sep in parts[2:-1:2]]
+
+            def note(raw: str, status: str) -> None:
+                plan.cites.extend(CiteChange(rel_page, ln, raw, n, None, status) for n in olds)
+
+            refs = []
+            for x in _SRC_REF_RE.finditer(line, 0, pos):
+                got = [_k(x.group(2))] if x.group(2) else raws_of(source_owner_of(wiki, idx, x.group(1)))
+                if got:
+                    refs.append((x.end(), got))
+            if rel_page.startswith("wiki/sources/"):
+                tg = main
+                if any(got != main for end, got in refs if pos - end <= _NEAR):
+                    if any(r in changed for r in [*main, *refs[-1][1]]):
+                        note("|".join(dict.fromkeys([*main, *refs[-1][1]])), "ambiguous")
+                    return
+            else:
+                tg = refs[-1][1] if refs else main
+            if not any(r in changed for r in tg):
+                return
+            if len(tg) > 1:
+                note("|".join(tg), "ambiguous")
+                return
+            own = tg[0]
+            table = m.re is _NTH_RE and (_TABLE_BEFORE_RE.search(line[:pos]) or _COLUMN_AFTER_RE.match(line, m.end()))
+            if table or (len(olds) == 1 and olds[0] < _LINE_MIN):
+                note(own, "unsure")
+                return
+            got_n = [mapn(own, n) for n in olds]
+            for i, rng in enumerate(is_range):
+                if rng and olds[i] < olds[i + 1]:
+                    got_n[i], got_n[i + 1] = map_span(own, olds[i], olds[i + 1])
+            news = [v[0] for v in got_n]
+            if None in news:
+                # 对得上的那几个也没改，不能记成 ok；整处按对不上的那个状态列出
+                note(own, next(st for v, st in got_n if v is None))
+                return
+            if olds == sorted(olds) and news != sorted(news):
+                note(own, "unsure")
+                return
+            plan.cites.extend(CiteChange(rel_page, ln, own, n, v, st) for n, (v, st) in zip(olds, got_n))
+            if news != olds:
+                parts[1::2] = [str(v) for v in news]
+                for i in reversed(range(len(is_range))):
+                    if is_range[i] and news[i] == news[i + 1]:
+                        del parts[2 * i + 2 : 2 * i + 4]  # 区间缩成一行：`L28–L28` 写成 `L28`
+                edits.append((*m.span("body"), "".join(parts)))
+
         for li in range(start_line, len(lines)):
             line = lines[li]
-            if ":" not in line and "：" not in line:
+            wordy = [m for pat in (_L_RE, _NTH_RE) for m in pat.finditer(line)]
+            if not wordy and ":" not in line and "：" not in line:
                 continue
             mline = masked[li] if li < len(masked) else line
             edits: list[tuple[int, int, str]] = []
@@ -345,6 +430,11 @@ def plan_rawfix(root: Path, src: Path) -> RawfixPlan:
                 record(own, n, s, e)
                 if (r := _RANGE_END_RE.match(line, e)) is not None:
                     record(own, int(r.group(1)), *r.span(1))
+            for m in wordy:
+                skip = _CCS_BEFORE_RE if m.re is _L_RE else _OWN_PAGE_BEFORE_RE
+                # 代码、整行注释里的不是出处
+                if mline[m.start()] == line[m.start()] and not skip.search(line[: m.start()]):
+                    word_cite(m, line, li + 1, edits)
             for s, e, t in sorted(edits, reverse=True):
                 line = line[:s] + t + line[e:]
                 dirty = True
