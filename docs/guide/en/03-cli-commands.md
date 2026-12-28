@@ -65,9 +65,21 @@ guanlan -C my-wiki query "What is X?" --model <model-id>
 |---|---|
 | `question` | The question text |
 | `--backfill` | Persist the synthesis into `wiki/syntheses/` through the **full write gate** (same subprocess + `raw/` snapshot path as ingest) |
+| `--profile PATH` / `--no-profile` | Use another asker profile / no profile this time (see below) |
 | `--model` | Override the default Agentao model |
 
 `--backfill` upgrades a one-shot Q&A into a governed write; without it the query is purely read-only.
+
+**Asker profile**: describe yourself in `~/.guanlan/USER.md` (background, interests, how you like answers). Read-only queries then adapt their angle, detail and wording; facts and citations still come from the KB. For example:
+
+```markdown
+- I manage quality at a food company; I know production, not the regulations
+- Give the conclusion first, then the evidence; explain a term the first time it appears
+```
+
+- UTF-8, at most 1500 characters, stored outside the KB; shared by all your KBs.
+- Writes such as `--backfill` and ingest, IM, MCP and `web --reader` never use it. For Web chat, see [Web host](05-web-host.md).
+- **The profile is sent to your model provider and logged in plain text in `agentao.log` in the KB root**, so leave out anything private.
 
 ---
 
@@ -186,7 +198,7 @@ Design detail: [`P4.30-一键入库.md`](../../P4.30-一键入库.md) (Chinese).
 
 ## Other commands
 
-- **Maintenance** `health` / `lint` / `graph` / `reindex` / `heal` → [Maintenance](04-maintenance.md)
+- **Maintenance** `health` / `lint` / `graph` / `reindex` / `heal` / `gc` / `stdcheck` / `repair` → [Maintenance](04-maintenance.md)
 - **`conflicts`**: KB-wide conflict list (zero-LLM, read-only). Reads every page's `## ⚠️ 资料冲突与待核` section, lists all open two-sided conflicts and counts one-sided pending items by type; entries not in the agreed format are counted separately with the pages that have the most, never treated as "no records". `--json` prints every entry. The Web checkup shows the same two groups under "Status (not counted)". Closing entries is still the Agent's job.
 - **Multi-format** `convert` → [Convert](07-convert.md) (for whole-book import see [`guanlan import`](#guanlan-import-src) above)
 - **Hosts** `web` / `mcp` / `im` (plus `im-login` / `im-identify`) → [Web host](05-web-host.md) / [MCP host](06-mcp-host.md) / [IM host](08-im-host.md)

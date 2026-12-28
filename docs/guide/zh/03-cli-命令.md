@@ -65,9 +65,21 @@ guanlan -C my-wiki query "什么是 X?" --model <model-id>
 |---|---|
 | `question` | 问题文本 |
 | `--backfill` | 把这次综合回填到 `wiki/syntheses/`,走**完整写门禁**(同 ingest 的子进程 + `raw/` 快照路径) |
+| `--profile 路径` / `--no-profile` | 换用另一份提问者画像 / 本次不带画像(见下) |
 | `--model` | 覆盖 Agentao 默认模型 |
 
 `--backfill` 把一次性问答升级为一次受治理的写入;不加则纯只读、零写盘。
+
+**提问者画像**:在 `~/.guanlan/USER.md` 写一段自我介绍(背景、关注点、喜欢的回答方式),只读问答就会据此调整切入角度、详略和用词,事实与引用仍以知识库为准。例如:
+
+```markdown
+- 做食品企业的质量管理,熟悉生产流程,不熟悉法规条文
+- 回答先给结论,再列依据;术语第一次出现时用一句话解释
+```
+
+- UTF-8 编码,不超过 1500 字,放在知识库之外;所有知识库共用。
+- `--backfill`、入库等写入任务、IM、MCP 和 `web --reader` 都不带画像。Web 对话里的用法见 [Web 宿主](05-web-宿主.md)。
+- **画像会发给模型服务商,并以明文记入库根的 `agentao.log`**,别写不想外传的内容。
 
 ---
 
@@ -184,7 +196,7 @@ guanlan -C my-wiki import --cancel           # 放弃等待确认或已暂停的
 
 ## 其余命令
 
-- **维护类** `health` / `lint` / `graph` / `reindex` / `heal` → [维护:体检与图谱](04-维护-体检-图谱.md)
+- **维护类** `health` / `lint` / `graph` / `reindex` / `heal` / `gc` / `stdcheck` / `repair` → [维护:体检与图谱](04-维护-体检-图谱.md)
 - **`conflicts`**:全库冲突清单(零 LLM,只读)。读各页 `## ⚠️ 资料冲突与待核` 节,列出全部双边 `open` 冲突,单边待核按类型计数;写法不合约定格式的条目单独计数并列出最多的页,不会被当作没有记录。`--json` 输出全部条目。Web 体检的「状态(不计入总数)」组也有这两类。结案仍由 Agent 按约定处理。
 - **多格式** `convert` → [多格式转换](07-多格式转换.md)(整本导入见上方 [`guanlan import`](#guanlan-import-src))
 - **宿主** `web` / `mcp` / `im`(连带 `im-login` / `im-identify`) → [Web 宿主](05-web-宿主.md) / [MCP 宿主](06-mcp-宿主.md) / [IM 宿主](08-im-宿主.md)

@@ -1,0 +1,52 @@
+name: Windows 演练
+
+# 照 Windows 指南在 windows-latest 上装一遍，再建库、入库、提问、打包、起 Web。
+# 用真的 agentao 连本地假模型，不需要密钥。只在相关文件改动时跑；也可手动触发。
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - "docs/guide/*/10-windows-*.md"
+      - "tests/deploy/windows.ps1"
+      - "tests/deploy/fake_llm.py"
+      - ".github/workflows/windows-drill.yml"
+      - "guanlan/**"
+      - "pyproject.toml"
+      - "uv.lock"
+  pull_request:
+    branches: [main]
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-drill-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  drill:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh] # Windows PowerShell 5.1 与 PowerShell 7
+    env:
+      GUANLAN_DRILL: disposable-vm
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: 装 uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: 打包
+        run: uv build --wheel
+
+      - name: 演练
+        shell: bash
+        run: ${{ matrix.shell }} -NoProfile -ExecutionPolicy Bypass -File tests/deploy/windows.ps1 "$(ls dist/*.whl)"

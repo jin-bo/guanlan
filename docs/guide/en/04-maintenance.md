@@ -196,6 +196,35 @@ guanlan -C my-wiki trash purge <entry>        # preview a permanent delete; add 
 
 ---
 
+## `guanlan gc`
+
+Cleans up the intermediate files that one-click imports leave in `workspace/`; over time they can outgrow the KB itself. **Zero-LLM.**
+
+```bash
+guanlan -C my-wiki gc         # preview only
+guanlan -C my-wiki gc --yes   # delete
+```
+
+It removes only the parsing output of **finished** import tasks and candidate pages left by failed quick captures. Uploaded originals and unfinished tasks are not touched.
+
+---
+
+## Standards documents: `stdcheck` and `repair`
+
+For KBs that hold national or industry standards. **Zero-LLM.**
+
+```bash
+guanlan -C my-wiki stdcheck                      # check the structure of standards; reports only
+guanlan -C my-wiki repair links                  # preview fixes to standard-number links; --yes to apply
+guanlan -C my-wiki repair raw --from new-raw/    # preview swapping in re-cleaned originals; --yes to apply
+```
+
+- **`stdcheck`** lists places to compare with the original: gaps in chapter numbers, clauses that lost their number, formulas turned into images, and so on.
+- **`repair links`** fixes links such as `[[GA/T 122]]` that break because of the "/". If the KB has that standard, the link points to its summary page; if not, it becomes plain text. `--all-std` also fixes broken links without a "/", such as `[[GB 7001]]`.
+- **`repair raw`** swaps in re-cleaned originals and rewrites the line numbers in wiki citations. The `--from` folder must have the same structure as `raw/`. Results are checked after writing and rolled back if `check`, `health` or similar get worse. More mismatched quotes also cause a rollback; if that is only because the original text changed, add `--accept-quotes`.
+
+---
+
 ## Exit codes
 
 | Code | Name | Meaning |

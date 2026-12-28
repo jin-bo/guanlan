@@ -56,6 +56,7 @@ uv run pytest tests/test_mcp.py          # P4.10 MCP host tests (skipped if guan
 uv run pytest tests/test_mcp_multikb.py  # P4.38 several KBs in one MCP server (kb_id selection, grouped search, partial failure, cross-KB ask: citation check, fallback, timeout)
 uv run pytest tests/test_mcp_ops.py       # #300 MCP health check (GET /healthz) and failure log (categories, partial failure, nothing sensitive, start line only after listening)
 # tests/deploy/drill.sh                    # #300 Linux deployment drill: systemd, kill mid-import, backup, wipe, restore, resume; real agentao + fake model. Only on a disposable VM — runs in CI (.github/workflows/deploy-drill.yml)
+# tests/deploy/windows.ps1 <wheel>        # Windows guide drill: install with uv, init, ingest, import, query, zip/unzip, Web, upgrade; real agentao + fake model. Only on a disposable machine — runs in CI under PowerShell 5.1 and 7 (.github/workflows/windows-drill.yml); keep the file UTF-8 with BOM
 uv run pytest tests/test_citations.py  # P4.39 structured citations (ref parsing, version status, raw location, MCP fields; end-to-end: ref in the answer → original file hash → PDF page)
 uv run pytest tests/test_web_tasks.py    # P4.33 background task center (TaskStore, /api/tasks, restart recovery, retention, cancel + rollback)
 uv run pytest tests/test_pgroup.py tests/test_web_writeblock.py  # P4.33 §4.6 leftover Agent process groups (real `sleep` groups; POSIX only): probe, runtime spawn hook, startup probe, write block / recheck / release
