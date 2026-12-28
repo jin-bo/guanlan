@@ -177,10 +177,9 @@ def test_ask_runs_in_the_chosen_kb(kbs):
         return AgentRunResult(ok=True, final_text="见 [[管理办法]]")
 
     mcp = build_mcp(kbs, runner=runner)
-    assert _call(mcp, "ask", {"question": "q", "kb_ids": ["标准"]}).structured_content == {
-        "answer": "见 [[管理办法]]",
-        "failed": [],
-    }
+    out = _call(mcp, "ask", {"question": "q", "kb_ids": ["标准"]}).structured_content
+    assert (out["answer"], out["failed"]) == ("见 [[管理办法]]", [])
+    assert [(c["ref"], c["kb_id"], c["page"]) for c in out["citations"]] == [("[[管理办法]]", "标准", PAGE)]
     assert "可选" in _error(_call(mcp, "ask", {"question": "q"}))
     assert "可选" in _error(_call(mcp, "ask", {"question": "q", "kb_ids": ["制度", "没有"]}))
     assert "不能为空" in _error(_call(mcp, "ask", {"question": " ", "kb_ids": ["制度", "标准"]}))
@@ -214,7 +213,12 @@ def test_cross_ask_merges_with_kb_tagged_citations(kbs):
     calls = []
     good = "制度要比价 [[制度:管理办法]]，标准要检修 [[标准:管理办法|办法]]。"
     r = _call(build_mcp(kbs, runner=_cross_runner(kbs, merged=good, calls=calls)), "ask", BOTH)
-    assert r.structured_content == {"answer": good, "failed": []}
+    out = r.structured_content
+    assert (out["answer"], out["failed"]) == (good, [])
+    assert [(c["ref"], c["kb_id"]) for c in out["citations"]] == [
+        ("[[制度:管理办法]]", "制度"),
+        ("[[标准:管理办法|办法]]", "标准"),
+    ]
     assert sorted(c[0] for c in calls) == sorted(["制度", "标准", "汇总"])  # N+1 次
     name, prompt, kw = calls[-1]
     assert name == "汇总" and kw["permission_mode"] == "read-only"

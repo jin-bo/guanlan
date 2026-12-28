@@ -6,15 +6,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from pathlib import Path
 
 from mcp.server.mcpserver.exceptions import ToolError
 
 from .. import stopscope
+from ..citations import CitationResolver, Ref, parse_refs
 from ..pages import WIKILINK_RE, _mask_fenced_blocks, _split_md_lines, link_stem
 from ..runtime import AgentRunner, run_agent_task
 from ..search import CorpusCache
-from .tools import AskEnvelope, fan_out, guard, pick_kb, tool_ask
+from .tools import AskEnvelope, Citation, ask_answer, fan_out, guard, pick_kb, tool_ask
 
 __all__ = ["tool_ask_kbs"]
 
@@ -63,6 +65,34 @@ def _citations(text: str) -> set[tuple[str, str]]:
     for raw in WIKILINK_RE.findall(_mask_fences(text)):
         kb_id, sep, page = raw.partition(":")
         out.add((kb_id.strip(), link_stem(page)) if sep else ("", link_stem(raw)))
+    return out
+
+
+def _split_kb(ref: Ref) -> tuple[str, Ref]:
+    """`[[库:页]]` 的引用 → (库, 去掉库标识的引用)；没带库标识的，库为空串。"""
+    kb_id, sep, page = ref.target.partition(":")
+    return (kb_id.strip(), ref._replace(target=page.strip())) if sep else ("", ref)
+
+
+def _structured(texts: Iterable[str], answers: dict[str, str], kbs: dict[str, Path]) -> list[Citation]:
+    """最终答案里的引用 → 结构化记录，按库标识分库解析。
+
+    `texts` 是最终答案；按库分列时逐库传入，一库答案里没闭合的围栏才不会吞掉下一库的引用。
+
+    汇总模型可能改动行号（`_merge` 只核对库与页名），故行号须在各库原答案里出现过，否则只给到页。
+    """
+
+    def key(kb_id: str, ref: Ref) -> tuple:
+        return kb_id, link_stem(ref.target), ref.line, ref.line_end
+
+    known = {key(*_split_kb(r)) for text in answers.values() for r in parse_refs(text)}
+    resolvers = {kb_id: CitationResolver(kbs[kb_id], kb_id) for kb_id in answers}
+    out = []
+    for raw in (r for text in texts for r in parse_refs(text)):
+        kb_id, ref = _split_kb(raw)
+        if kb_id not in resolvers:  # 汇总已核对过引用，正常到不了这里
+            continue
+        out.append(resolvers[kb_id].ref(ref, locate=key(kb_id, ref) in known))
     return out
 
 
@@ -116,12 +146,13 @@ def tool_ask_kbs(
     common = {"startup_model": startup_model, "runner": runner, "search_cache": search_cache}
     chosen = list(dict.fromkeys(kb_ids or [""]))
     if len(chosen) == 1:
-        return tool_ask(question, model, root=pick_kb(kbs, chosen[0]), **common)
+        root = pick_kb(kbs, chosen[0])
+        return tool_ask(question, model, root=root, kb_id=chosen[0] or next(iter(kbs)), **common)
 
     def ask_one(root: Path) -> str:
         with stopscope.time_limit(ASK_TIMEOUT_S) as expired:
             try:
-                return tool_ask(question, model, root=root, **common)["answer"]
+                return ask_answer(question, model, root=root, **common)
             except ToolError:
                 if expired.is_set():
                     raise ToolError(f"超过 {ASK_TIMEOUT_S:g} 秒没有答完，已停止。") from None
@@ -130,12 +161,15 @@ def tool_ask_kbs(
     found, failed = fan_out(kbs, chosen, ask_one, workers=ASK_WORKERS)
     answers = {kb_id: _tag_citations(text, kb_id) for kb_id, text in found.items()}
     if len(answers) == 1:
-        answer = next(iter(answers.values()))  # 只剩一个库有答案，没有可汇总的，省一次模型调用
+        texts = answers.values()
+        answer = next(iter(texts))  # 只剩一个库有答案，没有可汇总的，省一次模型调用
     else:
         first = next(iter(answers))  # 汇总用第一个答成的库的模型配置
         answer = _merge(question, answers, root=kbs[first], model=model or startup_model, runner=runner)
+        texts = [answer] if answer is not None else answers.values()
         if answer is None:
             answer = f"（未能汇总成一份，以下按库分列。）\n\n{_sections(answers)}"
+    citations = _structured(texts, answers, kbs)
     if failed:
         answer += f"\n\n> ⚠️ 未能查询：{'、'.join(f['kb_id'] for f in failed)}。以上不含这些库的内容。"
-    return {"answer": answer, "failed": failed}
+    return {"answer": answer, "citations": citations, "failed": failed}

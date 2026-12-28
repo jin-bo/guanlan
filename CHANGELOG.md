@@ -7,6 +7,7 @@
 
 ### 新增
 
+- **MCP 返回结构化引用**（#298，`guanlan/citations.py`）：`ask` 的 `citations` 按答案中的原样引用文本给出 Wiki 页、来源文档、文档版本，有行号时另给原文行号、PDF 页码和章节；`search` 命中 source 页时附 `citation`；`read_page` 传 `with_citations=true` 才返回（有的页引用比正文还长）。外部应用可用 `source_sha256` 认出自己手里的原件。原文与记录的版本对不上时不给位置。答案正文和原有字段不变。见 `docs/P4.39-结构化引用.md`。
 - **一键入库可跳过入库失败的篇目**（#295，`guanlan/oneclick.py`）：某一篇一直失败时，以前只能反复重试或放弃整个任务，后面的篇目和新的导入都被挡住。现在 `guanlan import --resume --skip-failed` 或 Web 暂停卡上的「跳过失败篇并继续」会跳过它、接着入后面的；完成时列出跳过的篇目和补入命令。失败仍默认暂停，不自动跳过；失败时已写下的 wiki 内容不会撤回，请跑一次 `guanlan check`。
 - **目录批量导入在解析前查重**（#295，`guanlan/oneclick.py`）：按原件内容比对，已由一键入库完整入库的、同一目录里内容相同的后几份直接跳过，不再花解析和模型审校的时间，并在摘要里列出。放弃过的任务里已入完的原件也认得出，重导时不会再跑一遍。要强制重导某一份，单独 `import <文件> --overwrite`。
 - **一个 MCP 服务可挂多个知识库**（#296、#297，`guanlan/mcp/`）：`guanlan mcp --kb 制度=/srv/kb/a --kb 标准=/srv/kb/b`。新增 `list_kbs`；`search` 可用 `kb_ids` 选库、不给即查全部，结果按库分组并带 `kb_id`，查不了的库列在 `failed`；读页、列页、图谱、体检用 `kb_id` 指定库，`ask` 见下条。单库用法不变，`search` 返回里多出 `kb_id` 与 `failed` 两个字段。随 MCP 发布的 `guanlan-query` 补了多库说明，另存过它的客户端需重新获取。

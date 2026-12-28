@@ -81,18 +81,18 @@ guanlan mcp --transport http --kb 制度=/srv/kb/a --kb 标准=/srv/kb/b
 // tools/call search { "query": "管理办法", "kb_ids": ["制度", "标准"], "limit": 5 }
 { "ok": true, "query": "管理办法", "pages_searched": 2, "matched": 2,
   "results": [
-    { "kb_id": "制度", "page": "wiki/sources/管理办法.md", "title": "管理办法", "type": "source", "score": 1.57, "snippet": "…" },
-    { "kb_id": "标准", "page": "wiki/sources/管理办法.md", "title": "管理办法", "type": "source", "score": 1.57, "snippet": "…" } ],
+    { "kb_id": "制度", "page": "wiki/sources/管理办法.md", "title": "管理办法", "type": "source", "score": 1.57, "snippet": "…", "citation": { … } },
+    { "kb_id": "标准", "page": "wiki/sources/管理办法.md", "title": "管理办法", "type": "source", "score": 1.57, "snippet": "…", "citation": { … } } ],
   "failed": [] }
 
 // tools/call read_page { "kb_id": "制度", "path": "wiki/sources/管理办法.md" }
-{ "path": "wiki/sources/管理办法.md", "title": "管理办法", "content": "…" }
+{ "path": "wiki/sources/管理办法.md", "title": "管理办法", "content": "…", "citations": [] }
 
 // 需要观澜代答时(HTTP 须 --allow-ask):tools/call ask { "question": "采购要几家比价?", "kb_ids": ["制度"] }
-{ "answer": "… [[管理办法]] …", "failed": [] }
+{ "answer": "… [[管理办法]] …", "citations": [ … ], "failed": [] }
 
 // 跨库:ask { "question": "采购和设备分别怎么管?", "kb_ids": ["制度", "标准"] }
-{ "answer": "… [[制度:管理办法]] … [[标准:管理办法]] …", "failed": [] }
+{ "answer": "… [[制度:管理办法]] … [[标准:管理办法]] …", "citations": [ … ], "failed": [] }
 ```
 
 ### 跨库问答
@@ -106,6 +106,33 @@ guanlan mcp --transport http --kb 制度=/srv/kb/a --kb 标准=/srv/kb/b
 - **注意模型配置**:各库作答用各自 `.env` 的模型,汇总用第一个答成的库的模型,所以**其他库的答案也会发给那个模型**。库之间不能共用模型服务时,不要放在一次 `ask` 里。
 
 MCP 客户端的调用超时要设得够长(几个库加汇总可能要几分钟)。想更快更省,就用 `search` + `read_page` 由客户端自己汇总。
+
+## 结构化引用
+
+外部应用要把引用做成可点击链接时,用这些字段,不必自己解析 `[[…]]`:
+
+| 工具 | 字段 | 内容 |
+|---|---|---|
+| `ask` | `citations` | 答案里的每处引用 |
+| `search` | 每条结果的 `citation` | 命中 source 页时是它的来源文档,其他页为 `null` |
+| `read_page` | `citations` | 传 `with_citations: true` 才填:本页的来源文档,以及正文中带行号的引用。可能比正文还长 |
+
+```jsonc
+{ "answer": "应每年检修([[标准甲|该标准]]:31)。",
+  "citations": [
+    { "ref": "[[标准甲|该标准]]:31", "kb_id": "标准",
+      "page": "wiki/sources/标准甲.md", "title": "标准甲",
+      "raw": "raw/std/标准甲.md", "raw_sha256": "…", "source_sha256": "…",
+      "version_status": "verified",
+      "line": 31, "line_end": null, "pdf_page": 5, "heading": "4.2 技术要求" } ],
+  "failed": [] }
+```
+
+- **换成链接**:在答案里查找 `ref` 的原文并替换。同一页可能既有 `[[甲]]:31` 又有 `[[甲]]`,先换长的。
+- **认出原件**:`source_sha256` 是上传原件的 SHA-256,拿它和你手里文件的指纹比对;`pdf_page` 是 PDF 的第几页。
+- **能不能跳到具体位置,看 `version_status`**:只有 `verified`(原文与摘要页记录的版本一致)才给行号、页码和章节。`drifted` 是原文改过,`missing` 是原文不在了或读不了,`unknown` 是没有版本记录,这三种只能打开页面。
+- 拿不准的一律为 `null`。引用实体页、概念页时没有来源文档;`ask` 的答案多半只引到页、不带行号。
+- 观澜不生成网址,也不提供读取 `raw/` 的工具。
 
 ## 在客户端注册
 
@@ -205,4 +232,4 @@ mkdir -p /tmp/elsewhere && cd /tmp/elsewhere && agentao
 - **HTTP 的网络信任边界 ≠ 注入信任边界**:`--auth-token-env`/`--allowed-host` 管"谁能连、绑哪个地址",与 P4.11 的提示词注入防御是两条正交的信任线,不互相顶替。
 - 是 **E2「远程 / scoped MCP」的前哨**;完整 OAuth / 多租户 source 级作用域留给 E2。
 
-参见:仓库 [`docs/P4.10-MCP宿主.md`](../../P4.10-MCP宿主.md)、[`docs/P4.17-MCP远程传输.md`](../../P4.17-MCP远程传输.md)、[`docs/P4.24-MCP技能发布.md`](../../P4.24-MCP技能发布.md)。
+参见:仓库 [`docs/P4.10-MCP宿主.md`](../../P4.10-MCP宿主.md)、[`docs/P4.17-MCP远程传输.md`](../../P4.17-MCP远程传输.md)、[`docs/P4.24-MCP技能发布.md`](../../P4.24-MCP技能发布.md)、[`docs/P4.39-结构化引用.md`](../../P4.39-结构化引用.md)。
