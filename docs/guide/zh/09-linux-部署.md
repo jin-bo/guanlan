@@ -122,6 +122,8 @@ sudo ./guanlan-backup.sh restore /var/backups/guanlan/kb-20261228T100000
 sudo install -o guanlan -g guanlan -m 600 my-model.env /srv/guanlan/kb/.env
 ```
 
+在原机器上恢复、又用过 Web 后台任务时,旧前像也还在,脚本会拒绝并给出目录(`/var/lib/guanlan/.guanlan/jobs/<16 位编号>`);把它也移到别处,再运行一次。
+
 只能恢复到**原来的绝对路径**:前像按库的路径查找,换了路径,中断的 Web 任务就不能回滚。换机器时先按「安装」建好用户与目录;用户名不同就加 `--owner <用户>`。
 
 启动前先核对:

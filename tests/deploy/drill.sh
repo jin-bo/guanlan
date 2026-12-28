@@ -134,12 +134,15 @@ refuses "MCP 运行时恢复" "请先停掉这些观澜进程" script restore "$
 sudo systemctl stop guanlan-mcp
 expect "正常停服不算失败" "$(systemctl is-failed guanlan-mcp || true)" inactive
 refuses "库还在时恢复" "本脚本不覆盖" script restore "$backup"
-sudo rm -rf $KB $WEB_KB $HOME_DIR/.guanlan
+sudo rm -rf $KB $WEB_KB
 sudo cp -r "$backup" $BACKUPS/bad
 echo x | sudo tee -a $BACKUPS/bad/kb.tar.gz >/dev/null
 refuses "备份损坏" "备份已损坏" script restore $BACKUPS/bad
 sudo test ! -e $KB || fail "损坏的备份留下了内容"
 script restore "$backup"
+refuses "旧前像还在时恢复" "本脚本不覆盖" script restore "$web_backup"
+sudo test ! -e $WEB_KB || fail "拒绝恢复却留下了内容"
+sudo mv $HOME_DIR/.guanlan/jobs $HOME_DIR/.guanlan/jobs.old
 script restore "$web_backup"
 expect "文件的大小、权限、属主、修改时间（到纳秒）与备份前一致" "$(files)" "$original"
 for kb in $KB $WEB_KB; do sudo install -o guanlan -g guanlan -m 600 /root/kb.env "$kb/.env"; done

@@ -122,6 +122,8 @@ sudo ./guanlan-backup.sh restore /var/backups/guanlan/kb-20261228T100000
 sudo install -o guanlan -g guanlan -m 600 my-model.env /srv/guanlan/kb/.env
 ```
 
+When you restore on the same machine and have used Web background tasks, the old preimages are still there too. The script refuses and names the directory (`/var/lib/guanlan/.guanlan/jobs/<16-digit hex id>`); move it away as well and run the script again.
+
 A backup can only be restored to its **original absolute path**: preimages are looked up by the KB's path, so under another path interrupted Web tasks can't be rolled back. On a new machine, create the user and directories first (see "Install"); if the user name differs, add `--owner <user>`.
 
 Check before starting:
