@@ -261,3 +261,52 @@ def test_remove_refuses_linked_source(kb: Path, what: str, capsys):
     assert main(["-C", str(kb), "remove", "x", "--yes"]) == EXIT_USAGE
     assert "是链接" in capsys.readouterr().err
     assert raw.is_file() and out.is_file() and not (kb / ".trash").exists()
+
+
+@pytest.mark.parametrize("what", ["page", "dir"])
+def test_ingest_refuses_linked_source(kb: Path, what: str, capsys):
+    """完整 ingest 同 flash：不运行 Agent，否则它按「尚无 source 页」新建，会经链接盖掉别的页。"""
+    from guanlan.ingest import run_ingest
+
+    wiki = kb / "wiki"
+    (kb / "raw/x.md").write_text("# x\n", encoding="utf-8")
+    if what == "page":
+        (wiki / "sources/x.md").symlink_to(wiki / "entities/甲.md")
+    else:
+        (wiki / "sources").rmdir()
+        (wiki / "sources").symlink_to(wiki / "entities", target_is_directory=True)
+
+    def runner(*_a, **_k):
+        raise AssertionError("不该运行 Agent")
+
+    assert run_ingest("raw/x.md", root=kb, runner=runner) == EXIT_USAGE
+    assert "是链接" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("what", ["page", "dir"])
+def test_heal_does_not_create_page_over_link(kb: Path, what: str):
+    """`[[漏]]` 断链是因为页是链接，不是缺页：heal 不建页；真正缺的照旧列出。"""
+    from guanlan.heal import compute_worklist
+
+    wiki = kb / "wiki"
+    for name in ("乙", "丁"):
+        text = PAGE.format(t=name, k="entity", b="见 [[x]] 与 [[真缺]]")
+        (wiki / f"entities/{name}.md").write_text(text, encoding="utf-8")
+    out = _outside(kb)
+    if what == "page":
+        (wiki / "concepts/x.md").symlink_to(out)
+    else:
+        (wiki / "concepts").rmdir()
+        (wiki / "concepts").symlink_to(out.parent, target_is_directory=True)
+    assert [w.target for w in compute_worklist(wiki)] == ["真缺"]
+
+
+def test_flash_refuses_linked_page_named_after_raw_file(kb: Path):
+    """摘要页按原文件名逐字命名且是链接：flash 不另建一张 slug 形的重复页。"""
+    (kb / "raw/报告（2024）.md").write_text("# x\n", encoding="utf-8")
+    (kb / "wiki/sources/报告（2024）.md").symlink_to(_outside(kb))
+
+    def runner(*_a, **_k):
+        raise AssertionError("不该运行 Agent")
+
+    assert run_flash_ingest("raw/报告（2024）.md", root=kb, runner=runner) == EXIT_USAGE

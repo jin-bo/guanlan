@@ -61,6 +61,7 @@ __all__ = [
     "is_link",
     "is_wiki_file",
     "iter_wiki_md",
+    "linked_page_stems",
     "iter_pages",
     "page_stem_groups",
     "page_stem_index",
@@ -666,6 +667,27 @@ def iter_wiki_md(wiki: Path, sub: str = "") -> Iterator[Path]:
     for path in sorted(base.rglob("*.md")):
         if not under_link(path.parent) and not is_link(path) and path.is_file():
             yield path
+
+
+def linked_page_stems(wiki: Path) -> frozenset[str]:
+    """`wiki/` 里因链接而不当页面的页名（`fold_stem` 折叠后）：页面自身是链接，或直接位于链接目录里。
+
+    这些页读不到，但并不缺失：heal 若照断链去建页，写入会经链接盖掉它指向的文件。只取文件名，不读内容。
+    """
+    out: set[str] = set()
+    for cur, dirs, files in os.walk(wiki):
+        linked = [d for d in dirs if is_link(Path(cur, d))]
+        dirs[:] = [d for d in dirs if d not in linked]
+        names = [n for n in files if is_link(Path(cur, n))]
+        for d in linked:
+            if d.startswith("."):
+                continue
+            try:
+                names += os.listdir(Path(cur, d))
+            except OSError:  # 悬空链接、无权限
+                continue
+        out.update(fold_stem(n[:-3].lower()) for n in names if n.endswith(".md"))
+    return frozenset(out)
 
 
 def iter_pages(wiki: Path) -> Iterator[Path]:

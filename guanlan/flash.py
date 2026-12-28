@@ -68,7 +68,14 @@ from .provenance import (
     format_digest_value,
     is_flash_meta,
 )
-from .rawio import atomic_write_bytes, atomic_write_text, detect_eol, dump_frontmatter, read_text_verbatim
+from .rawio import (
+    atomic_write_bytes,
+    atomic_write_text,
+    detect_eol,
+    dump_frontmatter,
+    linked_source_page,
+    read_text_verbatim,
+)
 from .reindex import _aliases, _apply_additions, _join_lines, _safe_anchor, _split_lines
 from .runtime import AgentRunner, AgentRunResult, run_agent_task
 from .sourcepage import locate_source_page, source_slug
@@ -521,6 +528,10 @@ def run_flash_ingest(
     # 链接不当页面，上面的归属判断看不到它背后的内容：照常落页会经目录链接盖掉已有页，失败回滚、登记 index / log
     # 时还会把链接指向的内容抄进库里。
     linked = [p for p in (page.parent, page, wiki / "index.md", wiki / "log.md") if is_link(p)]
+    if loc.page is None:  # 按点折横杠 / 原文件名逐字命名的页也可能是链接：不拦会另建一张重复的摘要页
+        other = linked_source_page(wiki / "sources", tpath.stem)
+        if other is not None and other not in linked:
+            linked.append(other)
     if linked:
         listing = "、".join(p.relative_to(kb).as_posix() for p in linked)
         print(f"✗ {listing} 是链接，flash 不写入；请换成普通文件或真实目录后重试。", file=sys.stderr)

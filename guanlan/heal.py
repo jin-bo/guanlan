@@ -27,7 +27,7 @@ from typing import Literal
 from .errors import EXIT_OK, GuanlanError
 from .gate import diff_raw, run_guarded_write_result
 from .lint import MISSING_ENTITY_MIN_REFS, missing_entities
-from .pages import link_resolution_index, link_stem, load_page_text, resolve_owner
+from .pages import fold_stem, link_resolution_index, link_stem, linked_page_stems, load_page_text, resolve_owner
 from .paths import require_kb_root
 from .runtime import AgentRunner
 from .variants import format_groups, variant_groups
@@ -139,8 +139,11 @@ def compute_worklist(
     wiki: Path, *, min_refs: int = MISSING_ENTITY_MIN_REFS, limit: int = DEFAULT_LIMIT
 ) -> list[HealWorkItem]:
     """算 heal worklist：复用 `lint.missing_entities`，按 (引用数降序, target 升序) 排序，
-    前 `limit` 项 `postponed=False`（本批执行）、其余 `postponed=True`（推迟，不静默丢弃）。"""
-    items = missing_entities(Path(wiki), min_refs=min_refs)
+    前 `limit` 项 `postponed=False`（本批执行）、其余 `postponed=True`（推迟，不静默丢弃）。
+
+    对应的页是链接的目标不进 worklist：页并不缺，建页会经链接写到别处；由 `check` 报 `page.symlink`。"""
+    linked = linked_page_stems(Path(wiki))
+    items = [m for m in missing_entities(Path(wiki), min_refs=min_refs) if fold_stem(m.target) not in linked]
     items.sort(key=lambda m: (-m.ref_count, m.target))
     return [
         HealWorkItem(
