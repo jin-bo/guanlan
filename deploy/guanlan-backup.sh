@@ -25,7 +25,10 @@ USAGE
 }
 
 # 正在运行的观澜服务（$1 = 子命令的正则）。库锁拦得住入库，但 Web 在锁外也会写任务记录。
-running() { pgrep -af "guanlan(\.cli)?( .*)? ($1)( |\$)" || true; }
+running() {
+  command -v pgrep >/dev/null || die "找不到 pgrep（procps），无法确认观澜服务是否在运行；请先安装。"
+  pgrep -af "guanlan(\.cli)?( .*)? ($1)( |\$)" || [ $? -eq 1 ] || die "pgrep 出错，无法确认观澜服务是否在运行。"
+}
 
 home_of() {
   local home
@@ -53,14 +56,16 @@ backup() {
   mkdir -p "$2"
   dest=$(realpath "$2")
   case $dest/ in "$kb"/*) die "备份不能放在知识库里面。" ;; esac
+  cd / # 属主可能进不了当前目录（如管理员的主目录），那样 find 会失败
 
   if [ -z "$ignore_running" ]; then
     busy=$(running 'web|im')
     [ -z "$busy" ] || die "请先停掉这些服务再备份："$'\n'"$busy"
   fi
 
-  # 指向库外的链接：归档里只有链接本身，恢复后内容就没了。
+  # 指向库外的链接：归档里只有链接本身，恢复后内容就没了。`.env` 本来就不备份，不算。
   links=$(as_owner find "$kb" -type l -print0 | while IFS= read -r -d '' link; do
+    [ "$link" != "$kb/.env" ] || continue
     case $(realpath -m "$link")/ in ("$kb"/*) ;; (*) printf '%s\n' "$link" ;; esac
   done)
   [ -z "$links" ] || die "这些链接指向库外，备份不到它们的内容；请先换成普通目录或文件："$'\n'"$links"
@@ -92,17 +97,18 @@ backup() {
   mv -T "$tmp" "$final"
   trap - EXIT
   echo "✓ 已备份：$final"
-  echo "  不含 .env；它和 /etc/guanlan/ 里的 token 请另行保管。备份里有对话和日志，按敏感数据存放。"
+  echo "  不含 .env；它和 /etc/guanlan/ 里的 token 请另行保管。备份里有对话、日志和 .agentao/mcp.json（可能含密钥），按敏感数据存放。"
 }
 
 restore() {
   [ $# -eq 1 ] || usage
   src=$(realpath "$1")
   [ -f "$src/manifest" ] && [ -f "$src/SHA256SUMS" ] || die "$1 不是完整的备份目录。"
+  cd /
   (cd "$src" && sha256sum --quiet -c SHA256SUMS) || die "备份已损坏，没有恢复任何内容。"
   [ "$(field format)" = 1 ] || die "不认识的备份格式。"
 
-  local kb key jobs busy staged
+  local kb key jobs busy staged parent
   kb=$(field kb)
   key=$(field jobs_key)
   [ -n "$owner_opt" ] && owner=$owner_opt || owner=$(field owner)
@@ -112,7 +118,7 @@ restore() {
   jobs=$jobs_home/$key
 
   if [ -z "$ignore_running" ]; then
-    busy=$(running 'web|im|mcp|import|ingest')
+    busy=$(running 'web|im|mcp|import|ingest|query|heal|audit|convert|reindex|remove|repair|trash|gc|graph')
     [ -z "$busy" ] || die "请先停掉这些观澜进程再恢复："$'\n'"$busy"
   fi
   # 只恢复到原路径：前像按路径找，换了路径，中断的 Web 任务就不能回滚。
@@ -120,7 +126,8 @@ restore() {
   [ ! -e "$kb" ] || die "$kb 已存在；请先把它移到别处，本脚本不覆盖。"
   [ ! -e "$jobs" ] || [ ! -f "$src/jobs.tar.gz" ] || die "$jobs 已存在；请先把它移到别处，本脚本不覆盖。"
 
-  mkdir -p "$(dirname "$kb")"
+  parent=$(dirname "$kb")
+  as_owner test -x "$parent" || die "$parent 不存在，或 $owner 进不去；请先照部署指南建好目录。"
   staged=$kb.restoring
   [ ! -e "$staged" ] || die "$staged 已存在，可能是上次没恢复完留下的；确认后删掉再试。"
   mkdir "$staged"
@@ -149,6 +156,7 @@ while [ $# -gt 0 ]; do
     *) args+=("$1"); shift ;;
   esac
 done
+[ -z "$jobs_home" ] || jobs_home=$(realpath -m "$jobs_home") # 后面会换当前目录
 case $command in
   backup | restore) "$command" ${args[@]+"${args[@]}"} ;;
   *) usage ;;

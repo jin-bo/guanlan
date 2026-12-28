@@ -20,7 +20,8 @@ fail() { echo "::error::$*" >&2; exit 1; }
 as() { sudo -u guanlan env HOME=$HOME_DIR "$RUN_PATH" "$@"; }
 g() { as "$BIN/guanlan" -C "$KB" "$@"; }
 mcp() { python3 tests/deploy/mcp_call.py "$@"; }
-script() { sudo deploy/guanlan-backup.sh "$@"; }
+# 从服务用户进不去的目录里运行：管理员多半就在自己的主目录下执行
+script() { sudo bash -c 'cd /root && exec "$@"' _ "$PWD/deploy/guanlan-backup.sh" "$@"; }
 code() { curl -s -o /dev/null -w '%{http_code}' "$@" || true; }
 expect() { [ "$2" = "$3" ] || fail "$1：应为「$3」，实为「$2」"; echo "✓ $1：$2"; }
 refuses() { # 说明 期望的提示 命令…
