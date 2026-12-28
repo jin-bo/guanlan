@@ -50,7 +50,15 @@ from .gate import (
     report_outcome,
     snapshot_raw,
 )
-from .pages import WIKILINK_RE, index_md_links, load_page, page_title, split_frontmatter, split_wikilink
+from .pages import (
+    WIKILINK_RE,
+    index_md_links,
+    is_link,
+    load_page,
+    page_title,
+    split_frontmatter,
+    split_wikilink,
+)
 from .paths import require_kb_root
 from .provenance import (
     FLASH_KEY,
@@ -510,6 +518,13 @@ def run_flash_ingest(
             return EXIT_USAGE
         page = wiki / "sources" / f"{slug}.md"
     slug = page.stem
+    # 链接不当页面，上面的归属判断看不到它背后的内容：照常落页会经目录链接盖掉已有页，失败回滚、登记 index / log
+    # 时还会把链接指向的内容抄进库里。
+    linked = [p for p in (page.parent, page, wiki / "index.md", wiki / "log.md") if is_link(p)]
+    if linked:
+        listing = "、".join(p.relative_to(kb).as_posix() for p in linked)
+        print(f"✗ {listing} 是链接，flash 不写入；请换成普通文件或真实目录后重试。", file=sys.stderr)
+        return EXIT_USAGE
 
     today = datetime.date.today().isoformat()
     staging = kb / STAGING_DIR / f"{slug}.md"

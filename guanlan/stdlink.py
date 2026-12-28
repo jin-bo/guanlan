@@ -30,6 +30,7 @@ from pathlib import Path
 from .errors import EXIT_CHECK_FAILED, EXIT_OK, GuanlanError
 from .pages import (
     WIKILINK_RE,
+    is_wiki_file,
     iter_pages,
     link_resolution_index,
     link_scan_text,
@@ -182,6 +183,8 @@ def std_source_index(wiki: Path) -> dict[str, list[tuple[str | None, str]]]:
     if not sources.is_dir():
         return {}
     for path in sorted(sources.glob("*.md")):
+        if not is_wiki_file(wiki, path):
+            continue
         meta, _ = load_page(path)
         if not isinstance(meta, dict):
             continue

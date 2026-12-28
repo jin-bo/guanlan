@@ -27,7 +27,7 @@ from pathlib import Path, PurePosixPath
 
 from .gate import _trusted_sources
 from .graph import build_graph
-from .pages import iter_pages, load_page, load_page_text
+from .pages import is_wiki_file, iter_pages, iter_wiki_md, load_page, load_page_text
 from .provenance import RAW_DIGEST_KEY, parse_digest_value
 from .rawio import atomic_write_text, find_source_page, read_text_verbatim, same_name_key, source_identity_keys
 from .remove import (
@@ -290,8 +290,8 @@ def _scan_source_pages(root: Path) -> list[_PageInfo]:
     out: list[_PageInfo] = []
     if not sources_dir.is_dir():
         return out
-    for page in sorted(sources_dir.rglob("*.md")):
-        if page.name.startswith(".") or not page.is_file():
+    for page in iter_wiki_md(sources_dir.parent, "sources"):
+        if page.name.startswith("."):
             continue
         try:
             text = page.read_text(encoding="utf-8")
@@ -520,7 +520,7 @@ def build_batch_plan(
     index_targets = {PurePosixPath(p).relative_to("wiki").as_posix() for p in moving_pages}
     index_lines: list[str] = []
     index_path = wiki / "index.md"
-    if index_targets and index_path.is_file():
+    if index_targets and is_wiki_file(wiki, index_path):
         _kept, index_lines = _prune_dangling(read_text_verbatim(index_path), index_targets)
 
     backlinks = _batch_backlinks(root, moving_pages)

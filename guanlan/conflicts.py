@@ -25,6 +25,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from .errors import GuanlanError
+from .pages import iter_wiki_md
 from .paths import require_kb_root
 
 TYPES = ("时序变化", "数据冲突", "解释分歧", "待核")
@@ -76,8 +77,8 @@ class ConflictReport:
 
 
 def _iter_pages(wiki: Path):
-    for path in sorted(wiki.rglob("*.md")):
-        if path.is_file() and not (path.parent == wiki and path.name in _SKIP_PAGES):
+    for path in iter_wiki_md(wiki):
+        if not (path.parent == wiki and path.name in _SKIP_PAGES):
             yield path
 
 

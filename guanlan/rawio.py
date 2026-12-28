@@ -45,7 +45,7 @@ from pathlib import Path, PurePosixPath
 import yaml
 
 from .errors import EXIT_OK, EXIT_USAGE
-from .pages import split_frontmatter
+from .pages import is_wiki_file, split_frontmatter
 
 # 文件名 stem 的 UTF-8 字节上限：Linux 文件名按字节计 255，还要留出 `-<序号>`、`.<名>.source.json`、
 # 任务清单 `<时间戳>-…json` 的余量。下载命名与一键入库的 sample 共用（`cap_utf8`）。
@@ -145,7 +145,7 @@ def find_source_page(sources_dir: Path, raw_stem: str, raw_rel: str | None = Non
     """
     for stem, legacy in _claim_candidates(raw_stem):
         page = sources_dir / f"{stem}.md"
-        if page.is_file() and (not legacy or _digest_names_raw(page, raw_stem, raw_rel)):
+        if is_wiki_file(sources_dir.parent, page) and (not legacy or _digest_names_raw(page, raw_stem, raw_rel)):
             return page
     return None
 
@@ -251,11 +251,12 @@ def source_identity(sources_dir: Path, raw_stem: str, raw_rel: str | None = None
     legacy = [stem for stem, is_legacy in _claim_candidates(raw_stem) if is_legacy]
     if not legacy:  # 文件名里没有可分解字符：没有旧算法形，身份就是新名，不必 stat（撞名检查对全部 raw 逐篇调）
         return slug
-    if any((sources_dir / f"{f}.md").is_file() for f in _slug_forms(slug)):
+    wiki = sources_dir.parent
+    if any(is_wiki_file(wiki, sources_dir / f"{f}.md") for f in _slug_forms(slug)):
         return slug
     for stem in legacy:
         page = sources_dir / f"{stem}.md"
-        if page.is_file() and _digest_names_raw(page, raw_stem, raw_rel):
+        if is_wiki_file(wiki, page) and _digest_names_raw(page, raw_stem, raw_rel):
             return stem
     return slug
 

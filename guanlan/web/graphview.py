@@ -20,7 +20,7 @@ from pathlib import Path
 
 from ..graph import Graph, Node, build_graph
 from ..graphstats import detect_communities, undirected_adjacency
-from ..pages import resolve_owner
+from ..pages import iter_wiki_md, resolve_owner
 
 __all__ = [
     "GRAPH_VIEW_MAX_NODES",
@@ -74,11 +74,11 @@ def build_snapshot(wiki: Path) -> GraphSnapshot:
 def _signature(wiki: Path) -> tuple:
     """`wiki/` 下全部 `.md` 的 (相对路径, mtime_ns, size)。比建图便宜一个量级（只 stat、不读页）。
 
-    取全部 `.md`（含 config 页与 `iter_pages` 会跳过的位置）：范围只会比建图读到的大，多出来的只会让
-    memo 多失效一次，不会漏失效。
+    取全部 `.md`（含 config 页）：范围只会比建图读到的大，多出来的只会让 memo 多失效一次，不会漏失效。
+    链接须同建图一样跳过：`stat` 跟随链接，把链接换成它指向的原文件时 mtime / size 都不变，会漏失效。
     """
     out = []
-    for p in wiki.rglob("*.md"):
+    for p in iter_wiki_md(wiki):
         try:
             st = p.stat()
         except OSError:  # 扫描中途被删：跳过，下一次请求自然重算

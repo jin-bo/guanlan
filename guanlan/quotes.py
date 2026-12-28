@@ -61,6 +61,7 @@ from .pages import (
     _CONFIG_PAGES,
     _split_md_lines,
     mask_code_spans,
+    is_wiki_file,
     iter_pages,
     link_resolution_index,
     load_page_text,
@@ -406,7 +407,7 @@ def source_owner_of(wiki: Path, idx: dict[str, str], target: str) -> str | None:
     if head in ("", "sources") and name and name not in (".", ".."):
         try:
             # Linux 上超长名（模型臆造的 `[[…]]:N`、`--page`）让 `is_file` 抛 ENAMETOOLONG，当没命中（同 health）。
-            hit = (wiki / "sources" / f"{name}.md").is_file()
+            hit = is_wiki_file(wiki, wiki / "sources" / f"{name}.md")
         except OSError:
             hit = False
         if hit:
@@ -528,7 +529,7 @@ def run_quotes(
             raise GuanlanError(f"{owner} 是 config 页，不核对引语")
         paths = [root / owner]
     else:
-        paths = sorted([*iter_pages(wiki), *(p for n in _CHECKED_CONFIG if (p := wiki / n).is_file())])
+        paths = sorted([*iter_pages(wiki), *(p for n in _CHECKED_CONFIG if is_wiki_file(wiki, p := wiki / n))])
 
     counts: collections.Counter[str] = collections.Counter()
     findings: list[QuoteFinding] = []
@@ -647,7 +648,7 @@ def _direct_page(root: Path, page: str) -> str | None:
     if not cand.startswith("wiki/"):
         return None
     try:
-        if not (root / cand).is_file():
+        if not is_wiki_file(root / "wiki", root / cand):
             return None
         # 大小写不敏感的盘（macOS）上 `Sources/x` 也 is_file：须按盘上真实大小写比对，否则 `rel` 不以
         # `wiki/sources/` 开头，source 页被当成普通页、改用 frontmatter sources 定范围（与全库跑结果不一致）。

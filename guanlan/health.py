@@ -46,6 +46,7 @@ from .pages import (
     VALID_TYPES,
     Finding,
     index_sync_state,
+    is_link,
     iter_pages,
     load_page,
     order_findings,
@@ -335,6 +336,8 @@ def _check_duplicate_stems(wiki: Path, content: frozenset[str]) -> list[Finding]
 
 def _check_overview_size(wiki: Path, root: Path) -> Finding | None:
     path = wiki / "overview.md"
+    if is_link(path):
+        return None  # 链接不当页面读，由 check 报
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:

@@ -34,7 +34,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from .pages import _mask_fenced_blocks, _split_md_lines, iter_pages, load_page, page_title, split_frontmatter
+from .pages import _mask_fenced_blocks, _split_md_lines, is_link, iter_pages, load_page, page_title, split_frontmatter
 
 __all__ = [
     "CATALOG_BUDGET_CHARS",
@@ -288,6 +288,8 @@ def overview_outline(path: Path) -> str | None:
     文件不存在或读不出 → None（调用方据此不提结构）。标题行原样给出（含 `#` 层级），不截断。
     frontmatter 与围栏的口径见 `_outline_scan`。
     """
+    if is_link(Path(path)):
+        return None  # 链接不当页面读（`pages.is_wiki_file`）
     try:
         text = Path(path).read_text(encoding="utf-8", errors="replace")
     except OSError:
