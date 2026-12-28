@@ -70,8 +70,8 @@ REPAIR_PROMPT = (
     "若门禁指出某**既有页丢失了原有 `sources` slug**（`sources.dropped`），"
     "请把该 slug **并回**（union 并集、不是覆盖）该页 frontmatter `sources`——ingest 只增不减来源；"
     "若你本次确实重写了该页，把旧来源补齐即可，不要动正文。"
-    "`conflicts.malformed` 是冲突节里格式不对的条目：按 conventions〈冲突与待核标记〉的固定格式改写该条，"
-    "状态后用 ` · ` 接类型与备注（单边写 `— open · 待核 · <缺口>`），不改条目内容。"
+    "`conflicts.malformed` 是冲突节里格式不对的条目。清单写明了每条错在哪、怎么改。按清单改格式。"
+    "固定格式见 conventions〈冲突与待核标记〉。不要改断言、出处和备注的意思。"
     "**不要运行 shell 命令或 `guanlan check`；读写文件只用内置文件工具。** "
     "修完用一句话说明改了什么。"
 )
@@ -777,7 +777,7 @@ def _report_warnings(warnings: list[Violation], *, file: IO[str]) -> None:
         )
     if malformed:
         print(
-            f"ℹ 本次新写入 {len(malformed)} 条冲突条目格式不合约定（警告非阻断，`guanlan conflicts` 读不到）：",
+            f"ℹ 本次新写入 {len(malformed)} 条冲突条目格式不对（警告非阻断）。请按下面的说明改：",
             file=file,
         )
         for w in malformed:
