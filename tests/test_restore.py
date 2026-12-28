@@ -141,22 +141,14 @@ def test_old_format_and_rollback_blocked(kb) -> None:
     assert "回滚" in plan_restore(kb, d.name).blocked
 
 
-def test_wiki_symlink_kb_is_manual_only(tmp_path) -> None:
-    """`wiki/` 是软链接的库：撤回记录标不合规项，T2 不给恢复，原因写明途经链接（§7）。"""
-    kb = tmp_path / "kb"
-    kb.mkdir()
-    (kb / "AGENTAO.md").write_text("# A\n", encoding="utf-8")
-    (kb / "SCHEMA.md").write_text("# S\n", encoding="utf-8")
-    (kb / "raw").mkdir()
-    real = tmp_path / "wiki-real"
-    real.mkdir()
-    os.symlink(real, kb / "wiki")
-    for f, t in (("index.md", "# 索引\n"), ("log.md", "# 时间线\n"), ("overview.md", "综述\n")):
-        (real / f).write_text(t, encoding="utf-8")
+def test_raw_symlink_kb_is_manual_only(kb, tmp_path) -> None:
+    """`raw/` 是软链接的库：撤回记录标不合规项，T2 不给恢复，原因写明途经链接（§7）。"""
+    real = tmp_path / "raw-real"
+    (kb / "raw").rename(real)
+    os.symlink(real, kb / "raw")
     _single(kb)
-    name = _remove(kb)
-    plan = plan_restore(kb, name)
-    assert plan.blocked and "wiki/sources/foo.md：路径途经软链接（wiki/）" in plan.blocked
+    plan = plan_restore(kb, _remove(kb))
+    assert plan.blocked and "raw/foo.md：路径途经软链接（raw/）" in plan.blocked
 
 
 # ---------- 往返 ----------

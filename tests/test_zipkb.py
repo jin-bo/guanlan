@@ -249,11 +249,11 @@ def test_dry_run_ignores_existing_output(kb: Path):
     assert out.read_bytes() == b"old"
 
 
-def test_output_inside_symlinked_wiki_storage_rejected(kb: Path, tmp_path: Path):
-    """wiki/ 是指向库外存储的符号链接时，输出落进该存储同样算库内，否则下次打包会把 zip 收进去。"""
-    store = tmp_path / "wiki-store"
-    (kb / "wiki").rename(store)
-    (kb / "wiki").symlink_to(store, target_is_directory=True)
+def test_output_inside_symlinked_raw_storage_rejected(kb: Path, tmp_path: Path):
+    """raw/ 是指向库外存储的符号链接时，输出落进该存储同样算库内，否则下次打包会把 zip 收进去。"""
+    store = tmp_path / "raw-store"
+    (kb / "raw").rename(store)
+    (kb / "raw").symlink_to(store, target_is_directory=True)
     assert _zip(kb, store / "x.zip") == EXIT_USAGE
     assert not (store / "x.zip").exists()
 
