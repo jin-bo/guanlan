@@ -270,6 +270,24 @@ def run_spec_text(prompt: str, instructions: str | None = None) -> str:
     return _YAML_UNSAFE_RE.sub(lambda m: f"\\u{ord(m.group()):04x}", text)
 
 
+def _feed_stdin(proc: subprocess.Popen, text: str) -> None:
+    """另起线程把 `text` 写进子进程 stdin 并关闭，之后 `communicate` 只管读输出。
+
+    不能交给带超时的 `communicate(input)`：Python 3.13 及以前，第一次超时时还没写完的部分，重试时不会再写，
+    子进程等剩余输入、我们等它结束，双方一直等下去。提示词超过管道容量（约 64 KB）且子进程启动慢就会碰到。
+    """
+    stdin, proc.stdin = proc.stdin, None  # 归写线程所有：communicate / Popen.__exit__ 都不再碰它
+
+    def feed() -> None:
+        try:
+            with stdin:
+                stdin.write(text)
+        except (OSError, ValueError):  # 子进程没读完就退出或被停止：与 communicate 一样忽略
+            pass
+
+    threading.Thread(target=feed, daemon=True).start()
+
+
 def _run_in_new_session(cmd: list[str], *, input: str, capture_output: bool, **kwargs) -> subprocess.CompletedProcess:
     """`subprocess.run` 的新会话版：中断（第二次 Ctrl+C / SIGHUP / SIGTERM 转成的 KeyboardInterrupt）时**整组**杀掉。
 
@@ -297,15 +315,15 @@ def _run_in_new_session(cmd: list[str], *, input: str, capture_output: bool, **k
             if ev is None:
                 stdout, stderr = proc.communicate(input)
             else:
-                pending = input  # communicate 只在第一次调用时收 input；超时后重试要传 None，输出不会丢
+                _feed_stdin(proc, input)
                 while True:
                     if ev.is_set():
                         raise stopscope.StopRequested
                     try:
-                        stdout, stderr = proc.communicate(pending, timeout=stopscope.POLL_SECONDS)
+                        stdout, stderr = proc.communicate(timeout=stopscope.POLL_SECONDS)
                         break
-                    except subprocess.TimeoutExpired:
-                        pending = None
+                    except subprocess.TimeoutExpired:  # 重试不丢已读到的输出
+                        pass
         except BaseException:
             stopscope.kill_group(proc)
             if hook is not None:
