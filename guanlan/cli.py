@@ -197,6 +197,7 @@ def _cmd_import(args: argparse.Namespace) -> int:
         backend=args.backend,
         toc_review=args.toc_review,
         flash=args.flash,
+        task_id=args.task_id,
     )
 
 
@@ -718,9 +719,16 @@ def _add_import_parser(sub, dir_parent) -> None:
     p.add_argument("--overwrite", action="store_true", help="允许覆盖旧一键入库任务写入的同一组 raw/ 文件")
     p.add_argument("--resume", action="store_true", help="继续本库未完成的入库任务（Web 发起的也可以）")
     p.add_argument("--skip-failed", action="store_true", help="与 --resume 同用：跳过入库失败的那篇，接着入后面的")
-    p.add_argument("--status", action="store_true", help="打印未完成任务的清单与进度（零 LLM）")
+    p.add_argument("--status", action="store_true", help="打印未完成任务的清单与进度（零 LLM）；加 --task-id 可查已完成的")
     p.add_argument("--cancel", action="store_true", help="放弃本库等待确认或已暂停的入库任务（parsed/ 产物保留）")
     p.add_argument("--json", action="store_true", help="结构化输出确认摘要/回执")
+    p.add_argument(
+        "--task-id",
+        default=None,
+        metavar="ID",
+        help="提交时指定任务号（英文字母、数字、_、-）；与 --status / --resume / --cancel 同用时只针对该任务。"
+        "同号再次提交只返回已有任务的状态",
+    )
     p.add_argument("--model", default=None, help="覆盖 Agentao 模型（透传每篇 ingest）")
     p.add_argument(
         "--thinking",

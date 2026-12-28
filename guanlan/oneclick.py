@@ -34,6 +34,7 @@ from .errors import EXIT_OK, EXIT_USAGE, GuanlanError
 from .gate import collect_agent_errors
 from .formats import BATCH_IMPORT_EXTS
 from .sourcerec import THIRD_PARTY_FALLBACKS, read_source_record, redact_url
+from .importreceipt import SCHEMA_VERSION, derive, id_key, id_problem, ingest_error_code, lookup_problem, make_request
 from .imageio import (
     ConvertError,
     ConvertResult,
@@ -106,7 +107,19 @@ def is_flash_task(task: dict) -> bool:
 
 
 class OneClickError(GuanlanError):
-    """一键入库的用法/状态错误（退出码 EXIT_USAGE）。"""
+    """一键入库的用法/状态错误（退出码 EXIT_USAGE）。`code` 是 `--json` 的稳定错误码（P4.40 §5）。"""
+
+    def __init__(self, message: str, *, code: str = "invalid_request", active_task_id: str | None = None) -> None:
+        super().__init__(message, exit_code=EXIT_USAGE)
+        self.code = code
+        self.active_task_id = active_task_id
+
+
+def _tag(exc: BaseException, code: str, task: dict | None = None) -> None:
+    """给异常记上错误码；`task` 非 None = 这个错误已写进该任务的清单（回执据此给任务状态、`ok` 为真，P4.40 §4）。"""
+    exc.import_code = code  # type: ignore[attr-defined]
+    if task is not None:
+        exc.import_task_id = task["task_id"]  # type: ignore[attr-defined]
 
 
 # ── 路径与清单 ───────────────────────────────────────────────────────────────
@@ -148,11 +161,11 @@ def load_task(root: Path, task_id: str) -> dict:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        raise OneClickError(f"找不到入库任务：{task_id}") from None
+        raise OneClickError(f"找不到入库任务：{task_id}", code="task_not_found") from None
     except (OSError, ValueError) as exc:
-        raise OneClickError(f"入库任务清单损坏：{path.name}（{exc}）") from None
+        raise OneClickError(f"入库任务清单损坏：{path.name}（{exc}）", code="internal") from None
     if not isinstance(data, dict) or data.get("task_id") != task_id:
-        raise OneClickError(f"入库任务清单损坏：{path.name}")
+        raise OneClickError(f"入库任务清单损坏：{path.name}", code="internal")
     return data
 
 
@@ -171,6 +184,29 @@ def iter_tasks(root: Path) -> list[dict]:
             out.append(data)
     out.sort(key=lambda t: (t.get("created", ""), t["task_id"]))
     return out
+
+
+def find_task(root: Path, task_id: str) -> dict:
+    """按任务号找清单（P4.40 §2.1）：逐字一致优先，其次只差大小写的。找不到 / 清单损坏 → `OneClickError`。"""
+    problem = lookup_problem(task_id)
+    if problem:
+        raise OneClickError(problem)
+    key = id_key(task_id)
+    hits = [t for t in iter_tasks(root) if id_key(t["task_id"]) == key]
+    for t in hits:
+        if t["task_id"] == task_id:
+            return t
+    return hits[0] if hits else load_task(root, task_id)  # 读不了的清单 `iter_tasks` 会跳过，这里报损坏而不是「没有」
+
+
+def _find_submitted(root: Path, task_id: str) -> dict | None:
+    """指定的新任务号是否已被占用；没有 → None。清单损坏照抛：不能把它当空号覆盖掉。"""
+    try:
+        return find_task(root, task_id)
+    except OneClickError as exc:
+        if exc.code == "task_not_found":
+            return None
+        raise
 
 
 def active_task(root: Path) -> dict | None:
@@ -213,9 +249,11 @@ def recover_stale(root: Path) -> list[str]:
         if state == "preparing":
             task["state"] = "failed"
             task["reason"] = "准备阶段中断（原执行者已退出）；准备是零 LLM 的，可重新导入。"
+            task["task_error_code"] = "interrupted"
         elif state == "running":
             task["state"] = "paused"
             task["reason"] = "执行中断（原执行者已退出）；继续后从未完成的那一篇重试。"
+            task["task_error_code"] = "interrupted"
             for it in task.get("items", []):  # 中断在途的那一篇不能继续显示「入库中」
                 if it.get("state") == "running":
                     it["state"] = "pending"
@@ -785,6 +823,9 @@ def prepare(
     toc_reviewer: TocReviewer | None = None,
     stop: threading.Event | None = None,
     html_extract: str = "auto",
+    task_id: str | None = None,
+    options: dict | None = None,
+    skip_ingested: bool = False,
 ) -> dict:
     """①–④（**调用方持锁**）：解析 → 整理 → 拆分 → 预检，停在 `awaiting_confirm`。返回任务清单。
 
@@ -794,6 +835,8 @@ def prepare(
     `toc_reviewer`：整理时送审目录（#175，见 tocreview.py）；None = 只用规则解析。
     `stop`：Web 的「停止」标志（#173）。置位后转换 / 审校子进程整组结束、步与步之间也检查，抛 `StopRequested`。
     停止（含 CLI 的 Ctrl+C）不是失败：任务记 `cancelled`，可立即重新导入；`parsed/` 残留由下次准备覆盖。
+    `task_id` / `options`（P4.40）：指定任务号；提交选项连同文件名与哈希记进 `request`，供再次提交时比对。
+    `skip_ingested`（P4.40 §3，只有 CLI 用）：内容已完整入库 → 不解析，任务直接记 `done`。
     准备阶段只停不续——重新导入与「从解析这一步续跑」几乎等价（MinerU 有解析缓存，原件仍在暂存区）。
     """
     if html_extract not in ("auto", "off"):  # 参数错先报：不为它整读一遍可达 256 MiB 的原件
@@ -802,13 +845,13 @@ def prepare(
         raise StopRequested
     src = Path(src).expanduser()
     if not src.is_file():
-        raise OneClickError(f"输入文件不存在：{src}")
+        raise OneClickError(f"输入文件不存在：{src}", code="input_not_found")
     _reject_if_active(root)
     sample = doc_sample(src.stem)
-    task_id = _new_task_id(root, sample)
+    task_id = task_id or _new_task_id(root, sample)
     upload_sha = sha256_file(src)
     if upload_sha is None:
-        raise OneClickError(f"输入文件读不出：{src}")
+        raise OneClickError(f"输入文件读不出：{src}", code="input_not_found")
     task: dict = {
         "task_id": task_id,
         "sample": sample,
@@ -821,6 +864,14 @@ def prepare(
         "items": [],
         "dry_run": dry_run,
     }
+    if options is not None:
+        task["request"] = make_request("file", [(src.name, upload_sha)], options)
+    if skip_ingested:
+        hit = _ingested_as(root, upload_sha, iter_tasks(root))
+        if hit is not None:
+            task["duplicates"] = [_duplicate(src.name, upload_sha, hit["kind"], raw=hit["raw"])]
+            task["skipped"] = [f"{src.name}（{hit['note']}）"]
+            return _finish_duplicates(root, task, emit, dry_run=dry_run)
     source = _attach_source(task, src, dry_run=dry_run)
     if html_extract != "auto":
         task["html_extract"] = html_extract
@@ -855,7 +906,9 @@ def _reject_if_active(root: Path) -> None:
     if existing is not None:
         raise OneClickError(
             f"已有未完成的入库任务 {existing['task_id']}（{_STATE_LABEL.get(existing['state'], existing['state'])}）；"
-            "请先继续（--resume）或放弃（--cancel）它。"
+            "请先继续（--resume）或放弃（--cancel）它。",
+            code="task_active",
+            active_task_id=existing["task_id"],
         )
 
 
@@ -886,17 +939,22 @@ def _guarded_prepare(
     try:
         with stop_scope(stop):
             body()
-    except (StopRequested, KeyboardInterrupt):
+    except (StopRequested, KeyboardInterrupt) as exc:
+        _tag(exc, "interrupted", None if dry_run else task)
         # 用户要求停止（Web「停止」/ CLI Ctrl+C）：不是失败，记已放弃，调用方随即释放写锁
         if not dry_run:
             task["state"] = "cancelled"
             task["reason"] = "准备阶段已按要求停止；可重新导入。"
+            task["task_error_code"] = "interrupted"
             save_task(root, task)
         log("■ 准备阶段已按要求停止")
         raise
     except BaseException as exc:
+        code = "prepare_failed" if isinstance(exc, Exception) else "interrupted"
+        _tag(exc, code, None if dry_run else task)
         if not dry_run:
             task["state"] = "failed"
+            task["task_error_code"] = code
             task["reason"] = str(exc) if isinstance(exc, Exception) else "准备阶段被中断"
             save_task(root, task)
             log(f"✗ 准备失败：{task['reason']}")
@@ -951,42 +1009,52 @@ def _path_key(path: str) -> str:
     return same_name_key(unicodedata.normalize("NFD", path).casefold())
 
 
-def scan_dir(folder: Path) -> tuple[list[Path], list[str]]:
-    """目录批量入库的扫描（零 LLM、只读目录项、不读内容，§2）。返回 (要导入的原件, 跳过说明)。
+def scan_dir(folder: Path) -> tuple[list[Path], list[dict]]:
+    """目录批量入库的扫描（零 LLM、只读目录项、不读内容，§2）。返回 (要导入的原件, 忽略的项)。
 
+    忽略的项 = `{"name", "kind", "note"}`：`kind` 是回执的固定取值（P4.40 §4），`note` 给人看。
     只收第一层常规文件、扩展名在 `BATCH_IMPORT_EXTS` 内、非空；按文件名码位排序。隐藏文件（含网址导入的
     出处记录 `.<名>.source.json`、`.DS_Store`）静默跳过；子目录、符号链接、不支持的格式、空文件列进跳过说明。
     0 份、超过 `BATCH_MAX_FILES`、准备产物路径相撞 → `OneClickError`。
     """
     files: list[Path] = []
-    skipped: list[str] = []
-    for p in sorted(folder.iterdir(), key=lambda x: x.name):
+    ignored: list[dict] = []
+
+    def ignore(name: str, kind: str, why: str) -> None:
+        ignored.append({"name": name, "kind": kind, "note": f"{name}（{why}）"})
+
+    try:
+        entries = sorted(folder.iterdir(), key=lambda x: x.name)
+    except OSError as exc:
+        raise OneClickError(f"输入目录读不出：{folder}（{exc.strerror or exc}）", code="input_not_found") from None
+    for p in entries:
         name = p.name
         if name.startswith("."):
             continue
         try:
             if p.is_symlink():
-                skipped.append(f"{name}（符号链接，不跟随）")
+                ignore(name, "symlink", "符号链接，不跟随")
             elif p.is_dir():
-                skipped.append(f"{name}/（子目录，不递归）")
+                ignore(f"{name}/", "directory", "子目录，不递归")
             elif not p.is_file():
-                skipped.append(f"{name}（不是普通文件）")
+                ignore(name, "not_regular", "不是普通文件")
             elif p.suffix.lower() not in BATCH_IMPORT_EXTS:
-                skipped.append(f"{name}（不支持的格式）")
+                ignore(name, "unsupported", "不支持的格式")
             elif p.stat().st_size == 0:
-                skipped.append(f"{name}（空文件）")
+                ignore(name, "empty", "空文件")
             else:
                 files.append(p)
         except OSError as exc:
-            skipped.append(f"{name}（读不出：{exc.strerror or exc}）")
+            ignore(name, "unreadable", f"读不出：{exc.strerror or exc}")
     if not files:
         exts = " ".join(sorted(BATCH_IMPORT_EXTS))
-        why = ("；已跳过：" + "、".join(skipped)) if skipped else ""
-        raise OneClickError(f"目录里没有可导入的文件：{folder}（只收第一层的 {exts}）{why}")
+        why = ("；已跳过：" + "、".join(x["note"] for x in ignored)) if ignored else ""
+        raise OneClickError(f"目录里没有可导入的文件：{folder}（只收第一层的 {exts}）{why}", code="input_rejected")
     if len(files) > BATCH_MAX_FILES:
         raise OneClickError(
             f"目录里有 {len(files)} 份可导入的文件，超过单批上限 {BATCH_MAX_FILES} 份；"
-            "准备阶段会一直占着库的写锁，请分成几个目录分批导入。"
+            "准备阶段会一直占着库的写锁，请分成几个目录分批导入。",
+            code="input_rejected",
         )
     samples = [doc_sample(p.stem) for p in files]
     clashes: list[str] = []
@@ -997,13 +1065,14 @@ def scan_dir(folder: Path) -> tuple[list[Path], list[str]]:
                 clashes.append(f"{files[i].name} 与 {files[j].name}：都会写 {hit}")
     if clashes:
         raise OneClickError(
-            "以下原件准备时会写到同一位置，请改名或挪走后再导入：\n  - " + "\n  - ".join(clashes)
+            "以下原件准备时会写到同一位置，请改名或挪走后再导入：\n  - " + "\n  - ".join(clashes),
+            code="input_rejected",
         )
-    return files, skipped
+    return files, ignored
 
 
-def _ingested_as(root: Path, sha: str, tasks: list[dict]) -> str | None:
-    """这份原件（按内容哈希）是否已由旧的一键入库任务**完整**入库且至今未变；是 → 跳过说明，否 → None。
+def _ingested_as(root: Path, sha: str, tasks: list[dict]) -> dict | None:
+    """这份原件（按内容哈希）是否已由旧的一键入库任务**完整**入库且至今未变；是 → `{"kind", "raw", "note"}`，否 → None。
 
     不看任务状态：放弃的任务里已入完的那几份同样算数。每一篇都须 raw/ 文件（含图片）与记录一致、source 页的
     `raw_digest` 指向它；撤回、改动过或有没入完的都不算，照常导入。不看篇目的 `state`：指纹只在入库成功后写，
@@ -1024,8 +1093,10 @@ def _ingested_as(root: Path, sha: str, tasks: list[dict]) -> str | None:
             ):
                 where = f"raw/{d['sample']}/" if d.get("split") else its[0]["raw"]
                 if any(_is_flash_ingested(root, it["raw"]) for it in its):  # 只有摘要页：别让人以为已完整整合
-                    return f"已快速收录、待加深：{where}；加深请逐篇运行 `guanlan ingest`"
-                return f"已入库：{where}"
+                    kind, note = "already_flash", f"已快速收录、待加深：{where}；加深请逐篇运行 `guanlan ingest`"
+                else:
+                    kind, note = "already_ingested", f"已入库：{where}"
+                return {"kind": kind, "raw": [it["raw"] for it in its], "note": note}
     return None
 
 
@@ -1035,26 +1106,52 @@ def _is_flash_ingested(root: Path, raw_rel: str) -> bool:
     return page is not None and is_flash_meta(load_page(page)[0])
 
 
-def _drop_duplicates(root: Path, files: list[Path]) -> tuple[list[Path], list[str]]:
-    """批量查重（#295，解析之前、零 LLM）：已完整入库的原件、同批内容相同的后几份不再导入。返回 (留下的, 跳过说明)。"""
+def _duplicate(name: str, sha: str, kind: str, *, raw: list[str] | None = None, same_as: str | None = None) -> dict:
+    return {"name": name, "upload_sha256": sha, "kind": kind, "raw": raw or [], "same_as": same_as}
+
+
+def _drop_duplicates(
+    root: Path, files: list[Path], shas: dict[Path, str | None]
+) -> tuple[list[Path], list[dict], list[str]]:
+    """批量查重（#295，解析之前、零 LLM）：已完整入库的原件、同批内容相同的后几份不再导入。
+
+    返回 (留下的, 回执用的重复项, 给人看的说明)。同批重复一律指向第一份，不串联（P4.40 §4）。
+    """
     tasks = iter_tasks(root)
     seen: dict[str, str] = {}
     keep: list[Path] = []
-    dups: list[str] = []
+    dups: list[dict] = []
+    notes: list[str] = []
     for p in files:
-        sha = sha256_file(p)
+        sha = shas[p]
         if sha is None:  # 读不出：留给准备阶段报错，指明是哪一份
             keep.append(p)
         elif sha in seen:
-            dups.append(f"{p.name}（与 {seen[sha]} 内容相同）")
+            dups.append(_duplicate(p.name, sha, "same_batch", same_as=seen[sha]))
+            notes.append(f"{p.name}（与 {seen[sha]} 内容相同）")
         else:
             seen[sha] = p.name
-            why = _ingested_as(root, sha, tasks)
-            if why:
-                dups.append(f"{p.name}（{why}）")
+            hit = _ingested_as(root, sha, tasks)
+            if hit is not None:
+                dups.append(_duplicate(p.name, sha, hit["kind"], raw=hit["raw"]))
+                notes.append(f"{p.name}（{hit['note']}）")
             else:
                 keep.append(p)
-    return keep, dups
+    return keep, dups, notes
+
+
+def _finish_duplicates(root: Path, task: dict, emit: Emit | None, *, dry_run: bool) -> dict:
+    """没有要导入的（全部已入库）：不解析、不调模型，任务直接记 `done`——任务号照样占用、之后查得到（P4.40 §3）。"""
+    task["state"] = "done"
+    task["finished"] = _now()
+    if not dry_run:
+        task["log"] = _rel(root, _log_file(root, task["task_id"]))
+        save_task(root, task)
+    log = TaskLog(root, None if dry_run else task["task_id"], emit)
+    for note in task["skipped"]:
+        log(f"  跳过 {note}")
+    log("✓ 没有要导入的：内容都已入库")
+    return task
 
 
 # 逐份准备后归并进 `docs[i]` 的字段（准备期字段；逐份预检不存，统一由 `precheck` 现算）
@@ -1072,28 +1169,28 @@ def prepare_batch(
     dry_run: bool = False,
     toc_reviewer: TocReviewer | None = None,
     stop: threading.Event | None = None,
+    task_id: str | None = None,
+    options: dict | None = None,
 ) -> dict:
     """P4.32：一个目录 = 一个批量任务（**调用方持锁**）。扫描一次 → 逐份 ①–④ 并归并 → 整批预检 → `awaiting_confirm`。
 
     任何一份准备失败 → 整批 `failed`，一篇都不落 `raw/`（决策P4.32-2）；停止 → 整批 `cancelled`。
-    `dry_run=True`：照跑、写 `parsed/`，但不创建任务记录（同 `prepare`）。
+    `dry_run=True`：照跑、写 `parsed/`，但不创建任务记录（同 `prepare`）。`task_id` / `options` 同 `prepare`。
+    全部原件都已入库 → 不解析，直接返回 `done` 的任务（P4.40 §3）。
     """
     if stop is not None and stop.is_set():
         raise StopRequested
     folder = Path(folder).expanduser()
     if not folder.is_dir():
-        raise OneClickError(f"输入目录不存在：{folder}")
+        raise OneClickError(f"输入目录不存在：{folder}", code="input_not_found")
     _reject_own_dir(root, folder)
     _reject_if_active(root)
-    files, skipped = scan_dir(folder)
-    files, dups = _drop_duplicates(root, files)
-    if not files:
-        raise OneClickError(
-            "目录里的文件都已入库，没有要导入的：" + "、".join(dups) + "。要重新导入某一份，请单独 `import <文件> --overwrite`。"
-        )
-    skipped += dups
+    scanned, ignored = scan_dir(folder)
+    shas = {p: sha256_file(p) for p in scanned}
+    files, dups, dup_notes = _drop_duplicates(root, scanned, shas)
+    skipped = [x["note"] for x in ignored] + dup_notes
     name = doc_sample(folder.resolve().name)
-    task_id = _new_task_id(root, f"{name}-批量")
+    task_id = task_id or _new_task_id(root, f"{name}-批量")
     task: dict = {
         "task_id": task_id,
         "kind": "batch",
@@ -1105,14 +1202,25 @@ def prepare_batch(
         "stages": {"confirm": "pending", "land": "pending"},
         # 扫描结果在建任务时就固定（含每份的样本名）：`--status` 与 Web 看得到要准备哪些原件，之后不再重扫
         "docs": [
-            {"upload": _origin_label(root, p), "sample": doc_sample(p.stem), "stages": dict.fromkeys(_DOC_STAGES, "pending")}
+            {
+                "upload": _origin_label(root, p),
+                "upload_sha256": shas[p],  # 准备中、准备失败时回执也要能按哈希对账
+                "sample": doc_sample(p.stem),
+                "stages": dict.fromkeys(_DOC_STAGES, "pending"),
+            }
             for p in files
         ],
         "skipped": skipped,
+        "duplicates": dups,
+        "ignored": [{"name": x["name"], "kind": x["kind"]} for x in ignored],
         "items": [],
         "prepared_sha256": {},
         "dry_run": dry_run,
     }
+    if options is not None:
+        task["request"] = make_request("dir", [(p.name, shas[p]) for p in scanned], options)
+    if not files:
+        return _finish_duplicates(root, task, emit, dry_run=dry_run)
     log = TaskLog(root, None if dry_run else task_id, emit)
     if not dry_run:
         save_task(root, task)
@@ -1121,7 +1229,7 @@ def prepare_batch(
         f"批量入库：{len(files)} 份原件" + (f"，跳过 {len(skipped)} 项" if skipped else "")
         + "；准备期间本库的其它写操作会被拒绝"
     )
-    for d in dups:
+    for d in dup_notes:
         log(f"  重复，跳过 {d}")
 
     def body() -> None:
@@ -1143,12 +1251,12 @@ def _reject_own_dir(root: Path, folder: Path) -> None:
     real_root = root.resolve()
     target = folder.resolve()
     if target == real_root:
-        raise OneClickError(f"不能把库根当输入目录导入：{folder}（第一层的 AGENTAO.md / SCHEMA.md 是配置，不是原件）")
+        raise OneClickError(f"不能把库根当输入目录导入：{folder}（第一层的 AGENTAO.md / SCHEMA.md 是配置，不是原件）", code="input_rejected")
     # 每个都 resolve：`raw/`、`wiki/`、`workspace/` 可能是指向别处的符号链接（只 resolve 库根会让守卫失效、`_rel` 报 ValueError）
     for label, own in (("raw", root / "raw"), ("wiki", root / "wiki"), ("workspace/parsed", _ws(root) / "parsed")):
         own = own.resolve()
         if target == own or own in target.parents:
-            raise OneClickError(f"不能导入库自己的 {label}/ 目录：{folder}")
+            raise OneClickError(f"不能导入库自己的 {label}/ 目录：{folder}", code="input_rejected")
 
 
 def _prepare_doc(
@@ -1185,7 +1293,8 @@ def _prepare_doc(
     except (StopRequested, KeyboardInterrupt):
         raise
     except Exception as exc:  # 一份失败即整批失败（决策P4.32-2）：原因指明是哪一份
-        raise OneClickError(f"第 {i + 1}/{n} 份 {src.name} 准备失败：{exc}") from exc
+        entry["error_code"], entry["error"] = "prepare_failed", str(exc)
+        raise OneClickError(f"第 {i + 1}/{n} 份 {src.name} 准备失败：{exc}", code="prepare_failed") from exc
     for k in _DOC_KEYS:
         if k in doc:
             entry[k] = doc[k]
@@ -1416,12 +1525,16 @@ def _prepare_steps(
 # ── 确认 / 放弃 ──────────────────────────────────────────────────────────────
 
 
-def cancel(root: Path, task_id: str) -> dict:
-    """放弃（awaiting_confirm / paused）：任务记 cancelled，`parsed/` 产物保留。"""
+def cancel(root: Path, task_id: str, *, reason: str | None = None, code: str | None = None) -> dict:
+    """放弃（awaiting_confirm / paused）：任务记 cancelled，`parsed/` 产物保留。
+
+    `reason` / `code`：提交时因冲突自动放弃的原因；用户自己放弃时不给，清单里原有的原因保留。"""
     task = load_task(root, task_id)
     if task.get("state") not in ("awaiting_confirm", "paused"):
-        raise OneClickError(f"任务 {task_id} 当前状态为 {task.get('state')}，不能放弃。")
+        raise OneClickError(f"任务 {task_id} 当前状态为 {task.get('state')}，不能放弃。", code="invalid_state")
     task["state"] = "cancelled"
+    if code is not None:
+        task["reason"], task["task_error_code"] = reason, code
     save_task(root, task)
     TaskLog(root, task_id, None)("已放弃")
     return task
@@ -1445,25 +1558,28 @@ def confirm(
     task = load_task(root, task_id)
     log = TaskLog(root, task_id, emit)
     if task.get("state") != "awaiting_confirm":
-        raise OneClickError(f"任务 {task_id} 当前状态为 {task.get('state')}，不在等待确认。")
+        raise OneClickError(f"任务 {task_id} 当前状态为 {task.get('state')}，不在等待确认。", code="invalid_state")
     ws = _ws(root)
     changed = [rel for rel, sha in task.get("prepared_sha256", {}).items() if sha256_file(ws / rel) != sha]
     if changed:
         task["state"] = "failed"
         task["reason"] = "确认前已解析的文件被改动：" + "、".join(changed[:5]) + "。请重新导入。"
+        task["task_error_code"] = "prepare_failed"
         save_task(root, task)
         log("✗ " + task["reason"])
-        raise OneClickError(task["reason"])
+        failed = OneClickError(task["reason"], code="prepare_failed")
+        _tag(failed, "prepare_failed", task)
+        raise failed
     pc = precheck(root, task)
     if _precheck_signature(pc) != _precheck_signature(task.get("precheck", pc)):
         task["precheck"] = pc
         save_task(root, task)
         log("✋ raw/ 的情况在确认前发生了变化，请查看新的预检结果后重新确认。")
-        raise OneClickError("raw/ 的情况在确认前发生了变化，旧的确认已失效；请重新确认。")
+        raise OneClickError("raw/ 的情况在确认前发生了变化，旧的确认已失效；请重新确认。", code=_precheck_code(pc))
     if pc["status"] == "conflict":
-        raise OneClickError("存在不可覆盖的冲突，只能放弃：\n  " + "\n  ".join(pc["details"]))
+        raise OneClickError("存在不可覆盖的冲突，只能放弃：\n  " + "\n  ".join(pc["details"]), code="raw_conflict")
     if pc["status"] == "overwritable" and not overwrite:
-        raise OneClickError("raw/ 中已有本次的目标文件；确认覆盖才能继续（--overwrite / 勾选「覆盖」）。")
+        raise OneClickError("raw/ 中已有本次的目标文件；确认覆盖才能继续（--overwrite / 勾选「覆盖」）。", code="overwrite_required")
     task["overwrite"] = pc["status"] == "overwritable"
     if flash:
         task["ingest_mode"] = FLASH_MODE
@@ -1471,6 +1587,8 @@ def confirm(
     task["stages"]["confirm"] = "done"
     task["state"] = "running"
     task["confirmed"] = _now()
+    task.pop("reason", None)  # 上次写入前复检退回等待确认时留下的原因
+    task.pop("task_error_code", None)
     save_task(root, task)
     mode = "，快速收录：只建摘要页" if flash else ""
     log(f"✓ 已确认，开始入库（{len(task['items'])} {_unit(task)}{mode}）")
@@ -1497,11 +1615,11 @@ def resume(
     task = load_task(root, task_id)
     log = TaskLog(root, task_id, emit)
     if task.get("state") != "paused":
-        raise OneClickError(f"任务 {task_id} 当前状态为 {task.get('state')}，不能继续。")
+        raise OneClickError(f"任务 {task_id} 当前状态为 {task.get('state')}，不能继续。", code="invalid_state")
     if skip_failed:
         failed = [it for it in task["items"] if it.get("state") == "failed"]
         if not failed:  # 用户暂停、落盘失败等：没有可跳过的，不悄悄当成普通续跑
-            raise OneClickError("本任务没有入库失败的篇目，无从跳过；直接继续即可。")
+            raise OneClickError("本任务没有入库失败的篇目，无从跳过；直接继续即可。", code="invalid_state")
         for it in failed:
             it["state"] = "skipped"
             log(f"⏭ 按要求跳过 {it['raw']}（入库失败）")
@@ -1515,6 +1633,7 @@ def resume(
             log("当前没有需要覆盖的旧文件，忽略 --overwrite")
     task["state"] = "running"
     task.pop("reason", None)
+    task.pop("task_error_code", None)
     task.pop("paused_by_user", None)  # 继续后不再是「用户暂停」状态，别让旧标志留在清单里
     save_task(root, task)
     log("▶ 继续入库")
@@ -1522,9 +1641,16 @@ def resume(
     return _execute(root, task, log=log, ingest=ingest, should_pause=should_pause, pc=pc)
 
 
-def _pause(root: Path, task: dict, log: TaskLog, reason: str) -> None:
+def _precheck_code(pc: dict) -> str:
+    # `ok`：确认前 raw/ 有变化、但现在没有冲突——不必清理，看 `state` 重新确认即可
+    return {"overwritable": "overwrite_required", "ok": "invalid_state"}.get(pc.get("status"), "raw_conflict")
+
+
+def _pause(root: Path, task: dict, log: TaskLog, reason: str, *, code: str | None) -> None:
+    """`code`：任务错误码（P4.40 §5）；None = 用户主动暂停，不是错误。"""
     task["state"] = "paused"
     task["reason"] = reason
+    task["task_error_code"] = code
     save_task(root, task)
     log("⏸ " + reason)
 
@@ -1545,6 +1671,7 @@ def _land(root: Path, task: dict, log: TaskLog, pc: dict | None = None) -> int:
             task.pop("confirmed", None)
         task["precheck"] = pc
         task["reason"] = "写入前复检发现 raw/ 有变化：" + "；".join(pc["details"])
+        task["task_error_code"] = _precheck_code(pc)
         save_task(root, task)
         log("✋ " + task["reason"])
         return EXIT_USAGE
@@ -1566,18 +1693,18 @@ def _land(root: Path, task: dict, log: TaskLog, pc: dict | None = None) -> int:
             # md 已在盘上却与记录不符 → 写入后被改动，停下报差异。
             if state[it["raw"]] is not None:
                 diffs = [rel for rel, sha in files.items() if state[rel] != sha]
-                _pause(root, task, log, f"{it['raw']} 上次写到一半，盘上与记录不符：" + "、".join(diffs[:5]))
+                _pause(root, task, log, f"{it['raw']} 上次写到一半，盘上与记录不符：" + "、".join(diffs[:5]), code="raw_conflict")
                 return EXIT_USAGE
         md = ws / it["parsed"]
         expected = (task.get("prepared_sha256") or {}).get(it["parsed"])
         if expected is not None and sha256_file(md) != expected:  # 暂停期间 parsed/ 被改：不能落未经确认的内容
-            _pause(root, task, log, f"{it['parsed']} 在确认后被改动或删除，与确认时的内容不符；请放弃后重新导入")
+            _pause(root, task, log, f"{it['parsed']} 在确认后被改动或删除，与确认时的内容不符；请放弃后重新导入", code="prepare_failed")
             return EXIT_USAGE
         text = md.read_text(encoding="utf-8")
         col = collect_for_promotion(text, source_md=md, root=ws / "parsed", stem=target.stem, strict=False)  # 准入边界 = parsed/
         expected_imgs = it.get("prepared_images")
         if expected_imgs is not None and {img.name: img.sha256 for img in col.images} != expected_imgs:
-            _pause(root, task, log, f"{it['parsed']} 引用的图片在确认后被改动或删除；请放弃后重新导入")
+            _pause(root, task, log, f"{it['parsed']} 引用的图片在确认后被改动或删除；请放弃后重新导入", code="prepare_failed")
             return EXIT_USAGE
         img_dir = _images_dir(target)
         it["sha256"] = _sha_bytes(col.markdown.encode("utf-8"))
@@ -1590,7 +1717,7 @@ def _land(root: Path, task: dict, log: TaskLog, pc: dict | None = None) -> int:
         with contextlib.redirect_stdout(sys.stderr):
             code = commit_md_with_images(target, col.markdown, col.images, overwrite=overwrite)
         if code != EXIT_OK:
-            _pause(root, task, log, f"写入 {it['raw']} 失败（退出码 {code}）")
+            _pause(root, task, log, f"写入 {it['raw']} 失败（退出码 {code}）", code="internal")
             return code
         it["land"] = "written"
         save_task(root, task)
@@ -1655,11 +1782,13 @@ def _execute(
 ) -> tuple[int, dict]:
     try:
         code = _land(root, task, log, pc)
-    except KeyboardInterrupt:  # 第二次 Ctrl+C / SIGTERM：同样不留 running（`writing` 项续跑时由 ⑤ 自行补记或重写）
-        _pause(root, task, log, "落 raw/ 时被中止，已暂停；继续会从未写完的那一份重试")
+    except KeyboardInterrupt as exc:  # 第二次 Ctrl+C / SIGTERM：同样不留 running（`writing` 项续跑时由 ⑤ 自行补记或重写）
+        _pause(root, task, log, "落 raw/ 时被中止，已暂停；继续会从未写完的那一份重试", code="interrupted")
+        _tag(exc, "interrupted", task)
         raise
     except Exception as exc:  # 与 ⑥ 同口径：不留 running（否则放弃被拒、只能等下次取锁恢复）
-        _pause(root, task, log, f"落 raw/ 异常（{type(exc).__name__}: {exc}），已暂停；处理后继续会从未写完的那一份重试")
+        _pause(root, task, log, f"落 raw/ 异常（{type(exc).__name__}: {exc}），已暂停；处理后继续会从未写完的那一份重试", code="internal")
+        _tag(exc, "internal", task)
         raise
     if code != EXIT_OK:
         return code, task
@@ -1673,7 +1802,9 @@ def _execute(
                 if x.get("state") == "running":
                     x["state"] = "pending"
             with contextlib.suppress(Exception):
-                _pause(root, task, log, f"入库被中断（{type(exc).__name__}），已暂停；继续会从未完成的那一篇重试")
+                code = "internal" if isinstance(exc, Exception) else "interrupted"
+                _pause(root, task, log, f"入库被中断（{type(exc).__name__}），已暂停；继续会从未完成的那一篇重试", code=code)
+        _tag(exc, task.get("task_error_code") or ("internal" if isinstance(exc, Exception) else "interrupted"), task)
         raise
 
 
@@ -1709,18 +1840,19 @@ def _ingest_items(
         raw_path = root / it["raw"]
         cur = sha256_file(raw_path)
         if cur != it.get("sha256"):
-            _pause(root, task, log, f"{it['raw']} 与任务记录不一致（被改动或删除），请核对后再继续")
+            _pause(root, task, log, f"{it['raw']} 与任务记录不一致（被改动或删除），请核对后再继续", code="raw_mutated")
             return EXIT_USAGE, task
         if it.get("state") == "done" and _digest_matches(root, it["raw"], cur):
             log(f"[{k}/{n}] 跳过 {it['raw']}（本任务已入库且指纹一致）")
             continue
         if should_pause():  # 放在跳过判定之后：剩下的都已入库时，暂停请求不必把任务停在「已暂停」
             task["paused_by_user"] = True  # 先置位，`_pause` 一次落盘
-            _pause(root, task, log, f"已按要求暂停（{k - 1}/{n} 篇已处理）")
+            _pause(root, task, log, f"已按要求暂停（{k - 1}/{n} 篇已处理）", code=None)
             return EXIT_OK, task
         it["state"] = "running"
         it["started"] = _now()
-        it.pop("exit_code", None)
+        for key in ("exit_code", "error_code", "error"):
+            it.pop(key, None)
         save_task(root, task)
         pi = progress_info(root, task)
         eta = f"，预计剩余约 {_fmt_duration(pi['eta_seconds'])}" if pi["eta_seconds"] else ""
@@ -1733,18 +1865,19 @@ def _ingest_items(
                 rc = ingest(it["raw"], root, flash=True) if is_flash_task(task) else ingest(it["raw"], root)
         except KeyboardInterrupt:
             it["state"] = "pending"
-            _pause(root, task, log, f"已立即中止；{it['raw']} 的 wiki 写入可能未经门禁收尾，请先运行 `guanlan check`")
+            _pause(root, task, log, f"已立即中止；{it['raw']} 的 wiki 写入可能未经门禁收尾，请先运行 `guanlan check`", code="interrupted")
             raise
         except Exception as exc:  # 不留 running：否则 Web 卡在「入库中」、放弃也被拒，只能等重启恢复
-            it["state"] = "failed"
-            _pause(root, task, log, f"[{k}/{n}] {it['raw']} 入库异常（{type(exc).__name__}: {exc}），已暂停；处理后继续会从这一篇重试，也可跳过它（{_SKIP_HINT}）")
+            it.update(state="failed", error_code="internal", error=f"{type(exc).__name__}: {exc}")
+            _pause(root, task, log, f"[{k}/{n}] {it['raw']} 入库异常（{type(exc).__name__}: {exc}），已暂停；处理后继续会从这一篇重试，也可跳过它（{_SKIP_HINT}）", code="internal")
             raise
         took = time.monotonic() - t0
         it.update(finished=_now(), seconds=round(took, 1), exit_code=rc)
         if rc != EXIT_OK:
-            it["state"] = "failed"
+            code = ingest_error_code(rc)
+            it.update(state="failed", error_code=code, error=agent_errors[-1] if agent_errors else f"入库失败（退出码 {rc}）")
             why = f"：Agentao {agent_errors[-1].rstrip('。.')}。" if agent_errors else "，"
-            _pause(root, task, log, f"[{k}/{n}] {it['raw']} 入库失败（退出码 {rc}）{why}已暂停；处理后继续会从这一篇重试，也可跳过它（{_SKIP_HINT}）")
+            _pause(root, task, log, f"[{k}/{n}] {it['raw']} 入库失败（退出码 {rc}）{why}已暂停；处理后继续会从这一篇重试，也可跳过它（{_SKIP_HINT}）", code=code)
             return rc, task
         it["state"] = "done"
         save_task(root, task)  # 先记完成再做统计：统计期间被中断不至于把已入库的这篇打回重跑
@@ -1761,6 +1894,7 @@ def _ingest_items(
     task["state"] = "done"
     task["finished"] = _now()
     task.pop("reason", None)
+    task.pop("task_error_code", None)
     task["links_after"] = _broken_links(root)
     save_task(root, task)
     done = sum(1 for it in items if it.get("state") == "done")
@@ -1802,6 +1936,11 @@ def summary_lines(task: dict, *, detail: bool = False, root: Path | None = None)
     est = task.get("estimate_seconds")
     label = "预演，未建任务" if task.get("dry_run") else _STATE_LABEL.get(task.get("state"), task.get("state"))
     lines = [f"任务 {task['task_id']}（{label}）"]
+    if task.get("duplicates") and not items and task.get("state") == "done":  # 全部已入库，什么都没做
+        lines.append("  没有要导入的，内容都已入库：")
+        lines += [f"    - {x}" for x in task.get("skipped") or []]
+        lines.append("  要强制重导某一份，请单独 `guanlan import <文件> --overwrite`。")
+        return lines
     if is_flash_task(task):
         lines.append("  模式：快速收录（只建摘要页，以后再加深）")
     if task.get("kind") == "batch":
@@ -1988,9 +2127,13 @@ def _default_toc_reviewer(root: Path, model: str | None, thinking: str | None) -
     )
 
 
-# `--json` 契约：每条出口在 stdout 恰好给一份 JSON。回执路径置 `emitted`；其余（用法错误、找不到任务等）
-# 由 `import_entrypoint` 末尾补一份 `{"ok": false, ...}`，错误文本取最后一条 stderr 消息。
-_JSON_OUT = {"emitted": False, "last_error": None}
+# `--json` 契约：每条出口在 stdout 恰好给一份 JSON。回执路径置 `emitted`；其余（被拒、出错）由
+# `import_entrypoint` 末尾按这里记下的内容补一份（`_emit_failure`）。`last_error` = 最后一条 stderr 消息；
+# `task_id` = 本次命令针对或建出的任务；`recorded` = 错误已写进该任务的清单。
+_JSON_IDLE = {
+    "emitted": False, "last_error": None, "code": None, "active_task_id": None, "root": None, "task_id": None, "recorded": False,
+}
+_JSON_OUT: dict = dict(_JSON_IDLE)
 
 
 def _stderr(line: str) -> None:
@@ -2005,23 +2148,93 @@ def _progress(line: str) -> None:
     print(f"[{time.strftime('%H:%M:%S')}] {line}", file=sys.stderr, flush=True)
 
 
-def _receipt(task: dict, json_output: bool, *, root: Path | None = None) -> None:
-    if json_output:
-        keep = (
-            "task_id", "kind", "ingest_mode", "state", "reason", "upload", "sample", "split", "docs", "skipped",
-            "precheck", "normalized", "stdcheck", "warnings", "estimate_seconds", "estimate_flash_seconds", "links_before", "links_after",
-        )
-        out = {k: task.get(k) for k in keep if k in task}
-        out["items"] = [
-            {k: it.get(k) for k in ("doc", "raw", "parsed", "chars", "pages", "path", "land", "state", "exit_code", "seconds") if k != "doc" or "doc" in it}
-            for it in task.get("items", [])
-        ]
-        if root is not None and task.get("state") in ("running", "paused"):
-            out["progress"] = progress_info(root, task)  # --status --json：给脚本看的进度
-        print(json.dumps(out, ensure_ascii=False, indent=2))
-        _JSON_OUT["emitted"] = True
+def _receipt_data(root: Path, task: dict) -> dict:
+    """任务的回执字段（P4.40 §4）：清单里的原样字段 + 现算的派生字段。"""
+    keep = (
+        "task_id", "kind", "ingest_mode", "state", "paused_by_user", "upload", "sample", "split", "skipped",
+        "precheck", "normalized", "stdcheck", "warnings", "estimate_seconds", "estimate_flash_seconds", "links_before", "links_after",
+    )
+    out = {k: task.get(k) for k in keep if k in task}
+    out.update({k: task.get(k) for k in ("reason", "task_error_code")})
+    out.update(derive(root, task, doc_entries(task)))
+    if task.get("state") in ("running", "paused"):
+        out["progress"] = progress_info(root, task)  # 给脚本看的进度
+    return out
+
+
+def _print_json(out: dict) -> None:
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    _JSON_OUT["emitted"] = True
+
+
+def _receipt(
+    root: Path, task: dict, json_output: bool, *, replayed: bool = False, error: tuple[str, str] | None = None
+) -> None:
+    """命令的回执。`error` = (错误码, 说明)：本次命令被拒绝，任务状态照给。"""
+    if not json_output:
+        if error is None:  # 被拒的说明已打在 stderr
+            print("\n".join(summary_lines(task)))
+        return
+    code, message = error or (None, None)
+    _print_json({
+        "schema_version": SCHEMA_VERSION,
+        "ok": error is None,
+        "error_code": code,
+        "error": message,
+        "replayed": replayed,
+        **_receipt_data(root, task),
+    })
+
+
+def _refuse(message: str, code: str) -> int:
+    """拒绝本次命令：说明打到 stderr，错误码留给 `--json` 的收尾。"""
+    _stderr(message)
+    _JSON_OUT["code"] = code
+    return EXIT_USAGE
+
+
+def _refuse_task(root: Path, task: dict, message: str, code: str, json_output: bool) -> int:
+    """同 `_refuse`，并附上内存里的任务（如刚现查过预检、还没落清单的）。"""
+    _refuse(message, code)
+    _receipt(root, task, json_output, error=(code, message))
+    return EXIT_USAGE
+
+
+def _note_failure(exc: BaseException) -> None:
+    """从异常取错误码等，留给 `_emit_failure`。"""
+    if isinstance(exc, KBLockBusy):
+        code = "kb_busy"
+    elif isinstance(exc, KeyboardInterrupt):
+        code = "interrupted"
     else:
-        print("\n".join(summary_lines(task, root=root)))
+        code = getattr(exc, "code", "invalid_request" if isinstance(exc, GuanlanError) else "internal")
+    _JSON_OUT["code"] = getattr(exc, "import_code", code)
+    _JSON_OUT["active_task_id"] = getattr(exc, "active_task_id", None)
+    recorded = getattr(exc, "import_task_id", None)
+    if recorded is not None:
+        _JSON_OUT.update(task_id=recorded, recorded=True)
+
+
+def _emit_failure(exit_code: int | None, error: str | None) -> None:
+    """没走到回执就结束的出口：错误已记在任务上 → 给任务回执、`ok` 为真；否则 `ok` 为假并给错误码（P4.40 §4）。"""
+    data: dict = {}
+    if _JSON_OUT["root"] is not None and _JSON_OUT["task_id"] is not None:
+        with contextlib.suppress(OneClickError, OSError):
+            data = _receipt_data(_JSON_OUT["root"], load_task(_JSON_OUT["root"], _JSON_OUT["task_id"]))
+    # 清单仍是「进行中」= 没记上（如磁盘满、收尾统计时被中止）：不能说受理了，否则调用方会一直等
+    ok = _JSON_OUT["recorded"] and data.get("state") not in (None, "preparing", "running")
+    out = {
+        "schema_version": SCHEMA_VERSION,
+        "ok": ok,
+        "exit_code": exit_code,
+        "error_code": None if ok else _JSON_OUT["code"] or "internal",
+        "error": None if ok else error,
+        "replayed": False,
+        **data,
+    }
+    if _JSON_OUT["active_task_id"]:
+        out["active_task_id"] = _JSON_OUT["active_task_id"]
+    _print_json(out)
 
 
 def import_entrypoint(
@@ -2044,12 +2257,13 @@ def import_entrypoint(
     toc_reviewer: TocReviewer | None = None,
     flash: bool = False,
     skip_failed: bool = False,
+    task_id: str | None = None,
 ) -> int:
     """`guanlan import` 的单一落地。`ingest` / `interactive` / `toc_reviewer` 供测试注入。
 
     `toc_review=False`（`--no-toc-review`）：目录只用规则解析，不调模型。
     """
-    _JSON_OUT.update(emitted=False, last_error=None)
+    _JSON_OUT.update(_JSON_IDLE)
     try:
         code = _import_main(
             root_dir,
@@ -2070,14 +2284,15 @@ def import_entrypoint(
             toc_reviewer=toc_reviewer,
             flash=flash,
             skip_failed=skip_failed,
+            task_id=task_id,
         )
     except Exception as exc:  # 意外异常（任务已就地暂停）：--json 照样给一份 JSON，再原样上抛
         if json_output and not _JSON_OUT["emitted"]:
-            err = f"{type(exc).__name__}: {exc}"
-            print(json.dumps({"ok": False, "exit_code": None, "error": err}, ensure_ascii=False))
+            _note_failure(exc)
+            _emit_failure(None, f"{type(exc).__name__}: {exc}")
         raise
     if json_output and not _JSON_OUT["emitted"]:
-        print(json.dumps({"ok": False, "exit_code": code, "error": _JSON_OUT["last_error"]}, ensure_ascii=False))
+        _emit_failure(code, _JSON_OUT["last_error"])
     return code
 
 
@@ -2101,41 +2316,46 @@ def _import_main(
     toc_reviewer: TocReviewer | None = None,
     flash: bool = False,
     skip_failed: bool = False,
+    task_id: str | None = None,
 ) -> int:
     modes = sum(bool(x) for x in (src, do_resume, status, do_cancel))
     if modes != 1:
-        _stderr("用法：guanlan import <文件或目录> | --resume | --status | --cancel（四选一）。")
-        return EXIT_USAGE
+        return _refuse("用法：guanlan import <文件或目录> | --resume | --status | --cancel（四选一）。", "invalid_request")
     if dry_run and not src:  # --dry-run 只对 `import <file>` 有意义：别让 `--resume --dry-run` 悄悄真跑入库 / 真放弃
-        _stderr("--dry-run 只能与 `import <文件或目录>` 同用（--resume / --status / --cancel 不支持预演）。")
-        return EXIT_USAGE
+        return _refuse("--dry-run 只能与 `import <文件或目录>` 同用（--resume / --status / --cancel 不支持预演）。", "invalid_request")
     if flash and not src:  # 模式在确认时写进任务清单，续跑沿用；不让 `--resume --flash` 中途换深度
-        _stderr("--flash 只能与 `import <文件或目录>` 同用；续跑沿用任务确认时的模式。")
-        return EXIT_USAGE
+        return _refuse("--flash 只能与 `import <文件或目录>` 同用；续跑沿用任务确认时的模式。", "invalid_request")
     if skip_failed and not do_resume:
-        _stderr("--skip-failed 只能与 --resume 同用。")
-        return EXIT_USAGE
+        return _refuse("--skip-failed 只能与 --resume 同用。", "invalid_request")
+    if task_id is not None:
+        if dry_run:
+            return _refuse("--task-id 不能与 --dry-run 同用（预演不建任务）。", "invalid_request")
+        problem = id_problem(task_id) if src else lookup_problem(task_id)
+        if problem:
+            return _refuse(problem, "invalid_request")
     try:
         root = require_kb_root(root_dir, writable=not status)
     except GuanlanError as exc:
-        _stderr(str(exc))
+        _refuse(str(exc), "invalid_request")
         return exc.exit_code
+    _JSON_OUT["root"] = root
     if not status and inside_write_run(root):
         # Agent 在 ingest / 可写 turn 里照技能说明跑 `guanlan import`：嵌套放行会让它在外层写门禁与快照里
         # 连续入库多篇。一键入库只由用户直接发起。
-        _stderr("一键入库不能在另一个写运行（ingest / 可写对话 / 一键入库作业）里嵌套执行；请由用户在外层结束后直接运行。")
-        return EXIT_USAGE
+        return _refuse(
+            "一键入库不能在另一个写运行（ingest / 可写对话 / 一键入库作业）里嵌套执行；请由用户在外层结束后直接运行。",
+            "invalid_request",
+        )
     if interactive is None:
         interactive = sys.stdin.isatty()
     if src and not dry_run and not yes and not interactive:
-        _stderr("非交互终端须加 --yes 才能开始入库（或用 --dry-run 只看确认摘要）。")
-        return EXIT_USAGE
+        return _refuse("非交互终端须加 --yes 才能开始入库（或用 --dry-run 只看确认摘要）。", "invalid_request")
     run_ingest_fn = ingest or _default_ingest(model, thinking)
     try:
         if status:
-            return _cli_status(root, json_output)
+            return _cli_status(root, json_output, task_id)
         if do_cancel:
-            return _cli_cancel(root, json_output)
+            return _cli_cancel(root, json_output, task_id)
         if do_resume:
             return _cli_resume(
                 root,
@@ -2145,6 +2365,7 @@ def _import_main(
                 yes=yes,
                 interactive=interactive,
                 skip_failed=skip_failed,
+                task_id=task_id,
             )
         return _cli_import(
             root,
@@ -2157,40 +2378,62 @@ def _import_main(
             ingest=run_ingest_fn,
             interactive=interactive,
             flash=flash,
+            task_id=task_id,
+            toc_review=toc_review,
             # 目录审校默认开启（#175），--dry-run 也审：预演的拆分结果须与正式运行一致；--no-toc-review 关掉
             toc_reviewer=(toc_reviewer or _default_toc_reviewer(root, model, thinking)) if toc_review else None,
         )
     except GuanlanError as exc:  # 含 KBLockBusy
+        _note_failure(exc)
         _stderr(str(exc))
         return exc.exit_code
     except (ConvertError, OSError) as exc:  # 图片超容量 / 落盘 IO 失败：任务已记失败或暂停，不抛 traceback
+        _note_failure(exc)
         _stderr(f"一键入库中止：{exc}")
         return EXIT_USAGE
-    except KeyboardInterrupt:
+    except KeyboardInterrupt as exc:
+        _note_failure(exc)
         _stderr("已中止。")
         return EXIT_USAGE
 
 
-def _cli_status(root: Path, json_output: bool) -> int:
-    busy = False
-    task = active_task(root)
-    # 只有可能需要恢复（preparing / running）时才去取写锁：库级锁不排队，--status 这种只读查询白占一下锁，
-    # 恰好此刻起步的 Web 作业 / CLI 写命令就会被误报「库被占用」。
-    if task is not None and task.get("state") in ("preparing", "running"):
-        try:
-            lock = acquire(root, "cli: import --status")
-        except KBLockBusy:
-            lock, busy = None, True
-        except OSError:  # 只读库等：建不出锁文件，不是「有人在写」
-            lock = None
-        try:
-            _recover_if_owner(root, lock)
-            task = active_task(root)
-        finally:
-            if lock is not None:
-                lock.release()
-    if busy:
+def _target(root: Path, task_id: str | None) -> dict | None:
+    """本次命令针对的任务：给了任务号就只认它（没有即抛），否则是本库未完成的那个。"""
+    task = find_task(root, task_id) if task_id is not None else active_task(root)
+    if task is not None:
+        _JSON_OUT["task_id"] = task["task_id"]
+    return task
+
+
+def _refreshed(root: Path, task: dict) -> dict:
+    """任务的最新状态：原执行者已退出的 preparing / running 先恢复。
+
+    只有可能需要恢复时才去取写锁：库级锁不排队，只读查询白占一下锁，恰好此刻起步的 Web 作业 / CLI 写命令
+    就会被误报「库被占用」。
+    """
+    if task.get("state") not in ("preparing", "running"):
+        return task
+    lock = None
+    try:
+        lock = acquire(root, "cli: import --status")
+    except KBLockBusy:
         _stderr(f"库正在被写（{describe_holder(read_holder(root))}）；以下为清单原样，未做恢复。")
+    except OSError:  # 只读库等：建不出锁文件，不是「有人在写」
+        pass
+    try:
+        _recover_if_owner(root, lock)
+        return load_task(root, task["task_id"])
+    finally:
+        if lock is not None:
+            lock.release()
+
+
+def _cli_status(root: Path, json_output: bool, task_id: str | None = None) -> int:
+    task = _target(root, task_id)
+    if task is not None:
+        task = _refreshed(root, task)
+        if task_id is None and task.get("state") not in ACTIVE_STATES:  # 恢复后已是失败，或恰好跑完
+            task = None
     if task is None:
         if json_output:
             print("null")
@@ -2199,30 +2442,31 @@ def _cli_status(root: Path, json_output: bool) -> int:
             print("没有未完成的一键入库任务。")
         return EXIT_OK
     if json_output:
-        _receipt(task, True, root=root)
+        _receipt(root, task, True)
     else:
         print("\n".join(summary_lines(task, detail=True, root=root)))
         print(f"  日志：{task.get('log')}")
     return EXIT_OK
 
 
-def _cli_cancel(root: Path, json_output: bool) -> int:
+def _cli_cancel(root: Path, json_output: bool, task_id: str | None = None) -> int:
+    if task_id is not None:
+        _target(root, task_id)  # 没有这个任务：不必等锁就能说清
     with acquire(root, "cli: import --cancel") as lock:
         _recover_if_owner(root, lock)
-        task = active_task(root)
+        task = _target(root, task_id)
         if task is None:
-            _stderr("没有未完成的一键入库任务。")
-            return EXIT_USAGE
+            return _refuse("没有未完成的一键入库任务。", "task_not_found")
         task = cancel(root, task["task_id"])
-    _receipt(task, json_output)
+    _receipt(root, task, json_output)
     return EXIT_OK
 
 
-def _cancel_locked(root: Path, task_id: str) -> dict:
+def _cancel_locked(root: Path, task_id: str, *, reason: str | None = None, code: str | None = None) -> dict:
     """放弃本次刚准备好的任务。锁恰好被别的写者拿着 → 不抛：任务留在等待确认，提示稍后 --cancel。"""
     try:
         with acquire(root, "cli: import --cancel"):
-            return cancel(root, task_id)
+            return cancel(root, task_id, reason=reason, code=code)
     except KBLockBusy as exc:
         _stderr(f"{exc}\n任务 {task_id} 仍在等待确认；等它结束后运行 `guanlan import --cancel` 放弃。")
         return load_task(root, task_id)
@@ -2230,6 +2474,16 @@ def _cancel_locked(root: Path, task_id: str) -> dict:
         task = load_task(root, task_id)
         _stderr(f"任务 {task_id} 已在别处推进（{_STATE_LABEL.get(task['state'], task['state'])}），未放弃。")
         return task
+
+
+def _reject_prepared(root: Path, task: dict, code: str, reason: str, message: str, json_output: bool) -> int:
+    """提交后发现不能入：自动放弃，原因记在任务上。没能放弃（锁被占 / 已在别处推进）时按被拒回执。"""
+    task = _cancel_locked(root, task["task_id"], reason=reason, code=code)
+    _stderr(message)
+    if json_output:  # --json 的 stdout 契约：任何结局都给一份 JSON 回执，不留空 stdout
+        recorded = task.get("task_error_code") == code
+        _receipt(root, task, True, error=None if recorded else (code, message))
+    return EXIT_USAGE
 
 
 def _ask_start() -> bool:
@@ -2255,27 +2509,27 @@ def _cli_resume(
     yes: bool = False,
     interactive: bool = False,
     skip_failed: bool = False,
+    task_id: str | None = None,
 ) -> int:
+    if task_id is not None:
+        _target(root, task_id)  # 没有这个任务：不必等锁就能说清
     with acquire(root, "cli: import --resume") as lock:
         _recover_if_owner(root, lock)
-        task = active_task(root)
+        task = _target(root, task_id)
         if task is None:
-            _stderr("没有未完成的一键入库任务。")
-            return EXIT_USAGE
+            return _refuse("没有未完成的一键入库任务。", "task_not_found")
         state = task["state"]
         if state == "paused":
             code, task = _run_with_pause(
                 resume, root, task["task_id"], overwrite=overwrite, skip_failed=skip_failed, emit=_progress, ingest=ingest
             )
-            _receipt(task, json_output)
+            _receipt(root, task, json_output)
             return code
         if state != "awaiting_confirm":
             _stderr("\n".join(summary_lines(task)))
-            _stderr("该任务不是「等待确认」或「已暂停」状态，无法继续。")
-            return EXIT_USAGE
+            return _refuse("该任务不是「等待确认」或「已暂停」状态，无法继续。", "invalid_state")
         if skip_failed:
-            _stderr("任务还在等待确认，没有可跳过的失败篇目；请去掉 --skip-failed。")
-            return EXIT_USAGE
+            return _refuse("任务还在等待确认，没有可跳过的失败篇目；请去掉 --skip-failed。", "invalid_state")
     # 等待确认：与 `import <file>` 的确认同一口径（问答期间不持锁；确认本身在锁内复检）
     pc = precheck(root, task)  # 现查（只读、不落清单）：存下的预检可能已过时；确认时仍在锁内复检
     # 摘要与回执（--json）都报现查结果：别让摘要/stdout 仍是过时的预检、结论却说冲突。只改内存。
@@ -2283,26 +2537,20 @@ def _cli_resume(
     _stderr("\n".join(summary_lines(task, detail=False)))  # 冲突/可覆盖的明细已在摘要里
     # 与 `import <file>` 同口径：明知会被 confirm 拒的情形先说清，别等用户答了「y」再拒。
     if pc.get("status") == "conflict":
-        _stderr("存在不可覆盖的冲突，只能放弃（--cancel）。")
-        if json_output:
-            _receipt(task, True)
-        return EXIT_USAGE
+        return _refuse_task(root, task, "存在不可覆盖的冲突，只能放弃（--cancel）。", "raw_conflict", json_output)
     if pc.get("status") == "overwritable" and not overwrite:
-        _stderr("raw/ 中已有本次的目标文件；如确认覆盖，请加 --overwrite 再 --resume。")
-        if json_output:
-            _receipt(task, True)
-        return EXIT_USAGE
+        message = "raw/ 中已有本次的目标文件；如确认覆盖，请加 --overwrite 再 --resume。"
+        return _refuse_task(root, task, message, "overwrite_required", json_output)
     if not yes and not interactive:
-        _stderr("非交互终端须加 --yes 才能确认开始入库。")
-        return EXIT_USAGE
+        return _refuse("非交互终端须加 --yes 才能确认开始入库。", "invalid_request")
     try:
         start = yes or _ask_start()
     except KeyboardInterrupt:  # 在确认提示处 Ctrl+C = 回答「否」（同 `_cli_import`）
         start = False
     if not start:
         _stderr("未开始；任务仍在等待确认（可再 --resume，或 --cancel 放弃）。")
-        if json_output:  # --json 契约：正常结局给回执，不落到兜底的 {"ok": false, "exit_code": 0}
-            _receipt(task, True)
+        if json_output:  # --json 契约：正常结局给回执，不落到兜底的失败回执
+            _receipt(root, task, True)
         return EXIT_OK
     with acquire(root, "cli: import --resume"):
         # 用户确认的是上面现查的预检：落进清单作为 confirm 的比对基线，否则存下的旧预检（如准备时的冲突、
@@ -2311,8 +2559,14 @@ def _cli_resume(
         if cur.get("state") == "awaiting_confirm" and cur.get("precheck") != pc:
             cur["precheck"] = pc
             save_task(root, cur)
-        code, task = _run_with_pause(confirm, root, task["task_id"], overwrite=overwrite, emit=_progress, ingest=ingest)
-    _receipt(task, json_output)
+        # 提交时要的快速收录：确认前中断的任务清单里还没有 `ingest_mode`，按提交记录沿用（P4.40 §2.3）
+        flash = bool((cur.get("request") or {}).get("flash"))
+        if flash:
+            _stderr("  模式：快速收录（沿用提交时的选择）")
+        code, task = _run_with_pause(
+            confirm, root, task["task_id"], overwrite=overwrite, emit=_progress, ingest=ingest, flash=flash
+        )
+    _receipt(root, task, json_output)
     return code
 
 
@@ -2329,25 +2583,48 @@ def _cli_import(
     interactive: bool,
     toc_reviewer: TocReviewer | None = None,
     flash: bool = False,
+    task_id: str | None = None,
+    toc_review: bool = True,
 ) -> int:
     origin = "cli: import --dry-run" if dry_run else "cli: import"
+    # 影响导入结果的选项，记生效值；--model / --thinking 不算（P4.40 §2.2）
+    options = {"backend": backend, "toc_review": toc_review, "flash": flash, "overwrite": overwrite}
+    if task_id is not None and _find_submitted(root, task_id) is not None:  # 先不取锁查：它可能正在执行
+        return _replay(root, src, task_id, options, json_output)
+    src = src.expanduser()
     # 目录 = 一个批量任务（P4.32）；其后的确认、落盘、入库与单份同一条路
-    prep = prepare_batch if src.expanduser().is_dir() else prepare
+    prep = prepare_batch if _input_kind(src) == "dir" else functools.partial(prepare, skip_ingested=not overwrite)
     try:
         with acquire(root, origin) as lock:
             _recover_if_owner(root, lock)
-            task = prep(
-                root, src, origin_kind="cli", backend=backend, emit=_progress, dry_run=dry_run, toc_reviewer=toc_reviewer
-            )
-    except KeyboardInterrupt:
+            # 持锁再查一次：并发的同号提交可能刚建了任务
+            taken = task_id is not None and _find_submitted(root, task_id) is not None
+            if not taken:
+                task = prep(
+                    root, src, origin_kind="cli", backend=backend, emit=_progress, dry_run=dry_run,
+                    toc_reviewer=toc_reviewer, task_id=task_id, options=options,
+                )
+    except KBLockBusy:
+        if task_id is None or _find_submitted(root, task_id) is None:
+            raise
+        taken = True  # 占着锁的正是同号的那次提交
+    except KeyboardInterrupt as exc:
+        _note_failure(exc)
         # 准备阶段第一次 Ctrl+C 就立即停止（#173）：转换子进程与本进程同组、一并收到 SIGINT；目录审校在新会话里，
         # 由 `_run_in_new_session` 整组结束。prepare 已把任务记为已放弃，锁随 with 释放。
         _stderr("已停止准备" + ("。" if dry_run else "；任务已放弃，可重新导入。"))
         return EXIT_USAGE
+    if taken:
+        return _replay(root, src, task_id, options, json_output)
+    if not dry_run:
+        _JSON_OUT["task_id"] = task["task_id"]
+    if task["state"] == "done":  # 内容都已入库，没有要确认的
+        _receipt(root, task, json_output)
+        return EXIT_OK
     # 进入 awaiting_confirm：释放锁（等待确认期间不妨碍其它写操作）
     if dry_run:
         if json_output:
-            _receipt(task, True)
+            _receipt(root, task, True)
         else:
             print("\n".join(summary_lines(task, detail=True)))
             print("（--dry-run：未创建任务记录，未写 raw/；中间产物在 workspace/parsed/）")
@@ -2357,17 +2634,18 @@ def _cli_import(
         _stderr("  模式：快速收录（只建摘要页，以后再加深）")
     pc = task["precheck"]
     if pc["status"] == "conflict":
-        task = _cancel_locked(root, task["task_id"])
-        _stderr("存在不可覆盖的冲突，任务已放弃。")
-        if json_output:  # --json 的 stdout 契约：任何结局都给一份 JSON 回执，不留空 stdout
-            _receipt(task, True)
-        return EXIT_USAGE
+        return _reject_prepared(
+            root, task, "raw_conflict", "raw/ 有不可覆盖的冲突，提交时已自动放弃。", "存在不可覆盖的冲突，任务已放弃。", json_output
+        )
     if pc["status"] == "overwritable" and not overwrite:
-        task = _cancel_locked(root, task["task_id"])
-        _stderr("raw/ 中已有本次的目标文件；如确认覆盖，请加 --overwrite 重新导入。任务已放弃。")
-        if json_output:
-            _receipt(task, True)
-        return EXIT_USAGE
+        return _reject_prepared(
+            root,
+            task,
+            "overwrite_required",
+            "raw/ 中已有本次的目标文件，提交时没有给 --overwrite，已自动放弃。",
+            "raw/ 中已有本次的目标文件；如确认覆盖，请加 --overwrite 重新导入。任务已放弃。",
+            json_output,
+        )
     try:
         start = yes or _ask_start()
     except KeyboardInterrupt:  # 在确认提示处 Ctrl+C = 回答「否」：不留一个挡住下次导入的等待确认任务
@@ -2376,11 +2654,48 @@ def _cli_import(
         task = _cancel_locked(root, task["task_id"])
         _stderr("已放弃；parsed/ 中的产物保留。")
         if json_output:
-            _receipt(task, True)
+            _receipt(root, task, True)
         return EXIT_OK
     with acquire(root, "cli: import"):
         code, task = _run_with_pause(
             confirm, root, task["task_id"], overwrite=overwrite, emit=_progress, ingest=ingest, flash=flash
         )
-    _receipt(task, json_output)
+    _receipt(root, task, json_output)
     return code
+
+
+def _input_kind(src: Path) -> str | None:
+    """输入是 "dir" / "file"，不存在 → None。上级目录无权进入时 `is_dir()` 会抛，统一报 `input_not_found`。"""
+    try:
+        return "dir" if src.is_dir() else "file" if src.is_file() else None
+    except OSError as exc:
+        raise OneClickError(f"输入读不出：{src}（{exc.strerror or exc}）", code="input_not_found") from None
+
+
+def _replay(root: Path, src: Path, task_id: str, options: dict, json_output: bool) -> int:
+    """用已有任务号再次提交（P4.40 §2.2）：提交内容相同 → 只返回该任务的状态，不执行也不续跑；不同 → 报冲突。"""
+    task = find_task(root, task_id)
+    src = src.expanduser()
+    kind = _input_kind(src)
+    gone = OneClickError(
+        f"输入不存在，无法核对是否同一次提交：{src}；查询请用 `--status --task-id {task_id}`。", code="input_not_found"
+    )
+    if kind is None:
+        raise gone
+    try:
+        files = scan_dir(src)[0] if kind == "dir" else [src]
+    except OneClickError as exc:
+        # 目录还在、里面的原件已清理：是「没法比对」，不是「文件不合要求」
+        if exc.code == "input_rejected" and not any(p.suffix.lower() in BATCH_IMPORT_EXTS for p in src.iterdir()):
+            raise gone from None
+        raise
+    shas = [(p.name, sha256_file(p)) for p in files]
+    unreadable = [name for name, sha in shas if sha is None]
+    if unreadable:
+        raise OneClickError("输入文件读不出：" + "、".join(unreadable), code="input_not_found")
+    if task.get("request") != make_request(kind, shas, options):
+        raise OneClickError(f"任务号 {task_id} 已用于另一次提交（文件或选项不同）；请换一个任务号。", code="task_id_conflict")
+    _JSON_OUT["task_id"] = task["task_id"]
+    _stderr(f"任务 {task['task_id']} 已提交过，以下是它的当前状态；本次没有执行任何操作。")
+    _receipt(root, _refreshed(root, task), json_output, replayed=True)
+    return EXIT_OK

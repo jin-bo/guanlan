@@ -7,6 +7,9 @@
 
 ### 新增
 
+- **外部应用可用 `guanlan import` 稳定入库**（#301，`guanlan/oneclick.py`、`guanlan/importreceipt.py`）：新增 `--task-id`，由调用方指定任务号，按号查询（完成后也能查）、续跑、放弃；同号再次提交只返回状态，不重复执行。`--json` 回执加 `schema_version`、`result`、篇数统计、每份原件与每篇的错误、来源 Wiki 页、重复与忽略的文件，并把「命令被拒」（`error_code`）和「任务失败」（`task_error_code`）分开。见使用指南「外部应用接入」、`docs/P4.40-外部入库CLI契约.md`。**行为变化**：
+  - 重复提交已完整入库的单个文件，或整个目录都已入库，现在直接成功（退出码 0），以前报错；`--overwrite` 仍强制重导单个文件。
+  - 准备失败时 `--json` 给出完整回执，`ok` 为真、`state` 为 `failed`，以前只有 `ok: false`；退出码不变。
 - **Windows 指南，补齐用户指南缺口**（`docs/guide/`）：新增中英「Windows 安装与使用」；安装篇补上模型配置（`.env`）、用 uv 安装与升级步骤，命令篇补上提问者画像，维护篇补上 `gc`、`stdcheck`、`repair`
 - **Linux 部署与备份恢复**（#300，`docs/guide/zh/09-linux-部署.md`、`deploy/`）：systemd 单元、停写备份与恢复脚本、中英指南。备份含知识库、入库任务状态和 Web 任务的回滚前像，不含 `.env`、MCP token 与 IM 登录凭据，但含库内 `.agentao/mcp.json`（可能有密钥）；恢复不覆盖已有的库，中断的导入可续跑，已完成的不重复入库。CI 在 Ubuntu 虚拟机上实跑整个流程（`tests/deploy/drill.sh`）。
 - **远程 MCP 服务可探活、有失败日志**（#300，`guanlan/mcp/oplog.py`）：新增 `GET /healthz`，全部库可读返回 `200 ok`，否则 `503 unavailable`。它免 token，但仍校验 Host / Origin，响应里不写是哪个库。工具失败时服务端 stderr 记一行：工具、库、错误分类、耗时；多库中部分失败、跨库 `ask` 汇总降级也会记。不记问题正文、错误原文和 token。HTTP 服务监听成功后另记一行启动日志。stdio 没有启动日志。
@@ -18,6 +21,7 @@
 
 ### 修复
 
+- **快速收录任务在确认前中断，续跑不再变成完整入库**（`guanlan/oneclick.py`）：模式以前在确认时才记下，此时中断再 `import --resume` 会按完整入库跑，多花模型费用。
 - **冲突条目格式不对时，写明错在哪、怎么改**（`guanlan/conflicts.py`、`guanlan/check.py`、`guanlan/gate.py`）：
   两个实际库共有近 200 条冲突条目 `guanlan conflicts` 读不到，多为类型后多写句号、自造类型（「缺口」「时效不明」）、
   自造状态（「部分闭合」）和漏写状态。以前只提示「不合约定格式」；现在 `check`、写入后的提示和自愈清单逐条说明原因与改法。
