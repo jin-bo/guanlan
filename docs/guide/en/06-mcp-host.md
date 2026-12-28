@@ -65,7 +65,7 @@ The ID is the `kb_id` in the interface. It may contain letters (Chinese included
 | `list_kbs` | none | `kbs`: `kb_id` and `name` (directory name) for each |
 | `search` | `kb_ids`: which to search, all if omitted; `limit` is **per KB** | `kb_id` on each hit; `failed`: KBs that couldn't be searched, with `kb_id` and `error` |
 | `read_page` / `list_pages` / `graph` / `health` / `lint` | `kb_id`: exactly one, required | none |
-| `ask` | `kb_ids`: required, only one for now | none |
+| `ask` | `kb_ids`: required, one or more | `failed`: KBs that couldn't answer, as in `search` |
 
 - A missing or unknown ID is an error that lists the available ones. With a single KB you can omit it everywhere.
 - Hits are **grouped by KB, not interleaved**: scores from two KBs aren't comparable. `pages_searched` and `matched` are totals.
@@ -89,10 +89,23 @@ A full exchange (list, search, read), showing `arguments` and results:
 { "path": "wiki/sources/管理办法.md", "title": "管理办法", "content": "…" }
 
 // If you want GuanLan to answer (HTTP needs --allow-ask): tools/call ask { "question": "…", "kb_ids": ["policy"] }
-{ "answer": "… [[管理办法]] …" }
+{ "answer": "… [[管理办法]] …", "failed": [] }
+
+// Across KBs: ask { "question": "…", "kb_ids": ["policy", "standards"] }
+{ "answer": "… [[policy:管理办法]] … [[standards:管理办法]] …", "failed": [] }
 ```
 
-For now, an answer that spans several KBs is up to the client, using `search` and `read_page`.
+### Asking across knowledge bases
+
+When `ask` gets several `kb_ids`, each KB answers in parallel (up to 4 at a time), then one more model call merges the answers:
+
+- **Citations carry the KB ID**: `[[policy:管理办法]]`. Split it and call `read_page(kb_id="policy", name="管理办法")` to read that page. When you ask a single KB, citations stay `[[管理办法]]`.
+- **Cost**: N KBs take N+1 model calls. If only one KB answers, there is no merge call.
+- **A KB fails or times out**: each KB gets 300 seconds, counted from when it starts running. KBs that couldn't answer are listed in `failed` with the reason and named at the end of the answer. It is an error only when all of them fail.
+- **Unreliable merges fall back to one section per KB**: if the merge fails, times out (also 300 seconds), or cites a page that isn't in the KB answers, you get the individual answers, with a note at the top saying they couldn't be merged. This check only confirms that the citations exist. It does not judge whether the merged wording is accurate.
+- **Mind the model settings**: each KB answers with the model in its own `.env`; the merge uses the model of the first KB that answered, so **the other KBs' answers are sent to that model too**. If two KBs must not share a model service, don't put them in the same `ask`.
+
+Give the MCP client a long enough call timeout, since several KBs plus the merge can take minutes. For something faster and cheaper, let the client combine `search` and `read_page` itself.
 
 ## Register in a client
 

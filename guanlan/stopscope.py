@@ -23,6 +23,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Iterator
 from contextvars import ContextVar
 from typing import Protocol
@@ -38,7 +39,9 @@ __all__ = [
     "isolate_kwargs",
     "kill_group",
     "spawn_scope",
+    "stop_limited",
     "stop_scope",
+    "time_limit",
     "wait",
 ]
 
@@ -102,6 +105,45 @@ def spawn_scope(hook: SpawnHook | None) -> Iterator[None]:
 
 def current_hook() -> SpawnHook | None:
     return _hook.get()
+
+
+_limited: set[threading.Event] = set()  # 正在 `time_limit` 内的各处的停止标志
+_closing = threading.Event()
+
+
+@contextlib.contextmanager
+def time_limit(seconds: float) -> Iterator[threading.Event]:
+    """给本线程里的子进程一个时限：到点置停止标志，子进程整组结束并抛 `StopRequested`。
+
+    产出那个标志，调用方据它分辨「超时」与别的失败。进程正在退出（`stop_limited` 之后）时直接抛
+    `StopRequested`，不再起子进程。"""
+    event = threading.Event()
+    _limited.add(event)  # 先登记再查标志：与 `stop_limited` 交错时至少有一边看得到对方
+    if _closing.is_set():
+        _limited.discard(event)
+        raise StopRequested("服务正在退出")
+    timer = threading.Timer(seconds, event.set)
+    timer.daemon = True
+    timer.start()
+    try:
+        with stop_scope(event):
+            yield event
+    finally:
+        timer.cancel()
+        _limited.discard(event)
+
+
+def stop_limited(timeout: float) -> None:
+    """进程退出前调用：停掉所有 `time_limit` 内的子进程，最多等 `timeout` 秒，此后不再放行新的。
+
+    这些子进程在自己的会话里，发给本进程组的终止信号到不了；计时器又随本进程一起消失，
+    不停掉它们就会没有时限地跑下去。"""
+    _closing.set()
+    for event in list(_limited):
+        event.set()
+    deadline = time.monotonic() + timeout
+    while _limited and time.monotonic() < deadline:
+        time.sleep(0.02)
 
 
 @contextlib.contextmanager

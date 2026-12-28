@@ -5,7 +5,7 @@
 
 - **带返回类型注解（`TypedDict`）**：SDK 据此自动生成 output schema，使结果落 `structuredContent`
   + JSON 文本块兜底（决策P4.10-10）；缺注解会退化为纯文本串、失对象契约。
-- **统一 in-band error 总壳**（决策P4.10-16）：`@_guard` 把任何核函数意外抛出收敛为 `ToolError`
+- **统一 in-band error 总壳**（决策P4.10-16）：`@guard` 把任何核函数意外抛出收敛为 `ToolError`
   ——MCPServer/lowlevel 把它转成 MCP in-band tool error 返回调用方，**绝不冒泡杀 server / 破 stdio 帧**。
 - **路径单一口径**（决策P4.10-9）：`page`/`path` 字段 = 相对库根、带 `wiki/` 前缀（如
   `wiki/entities/DeFi.md`），与 P5.0 `SearchHit.page` / Web 端点同口径；`read_page` 直接吃
@@ -59,6 +59,8 @@ __all__ = [
     "ReportEnvelope",
     "HealthEnvelope",
     "AskEnvelope",
+    "guard",
+    "fan_out",
     "dir_label",
     "pick_kb",
     "tool_list_kbs",
@@ -73,9 +75,10 @@ __all__ = [
 ]
 
 _F = TypeVar("_F", bound=Callable[..., Any])
+_R = TypeVar("_R")
 
 
-def _guard(name: str) -> Callable[[_F], _F]:
+def guard(name: str) -> Callable[[_F], _F]:
     """统一 in-band error 总壳（决策P4.10-16）：核函数任何意外抛出 → `ToolError`。
 
     SDK 的 lowlevel `call_tool` handler 把 `ToolError`（及任何异常）转成 MCP in-band tool error
@@ -190,9 +193,10 @@ class HealthEnvelope(ReportEnvelope):
 
 
 class AskEnvelope(TypedDict):
-    """`ask` 信封：观澜只读 Agentao 综合出的带 `[[引用]]` 答案。"""
+    """`ask` 信封：观澜只读 Agentao 综合出的带 `[[引用]]` 答案；`failed` 同 `search`（P4.38）。"""
 
     answer: str
+    failed: list[_KbFailure]
 
 
 # ───────────────────────── 多库（P4.38，见 docs/P4.38-MCP多库.md） ─────────────────────────
@@ -242,7 +246,33 @@ def tool_list_kbs(*, kbs: dict[str, Path]) -> KbsEnvelope:
     return {"kbs": [{"kb_id": kb_id, "name": dir_label(root) or kb_id} for kb_id, root in kbs.items()]}
 
 
-@_guard("search")
+def fan_out(
+    kbs: dict[str, Path], kb_ids: list[str], fn: Callable[[Path], _R], *, workers: int
+) -> tuple[dict[str, _R], list[_KbFailure]]:
+    """在选定的各库上并行跑 `fn(库根)`，返回（按所选顺序的各库结果, 失败的库）。
+
+    一个库失败只进失败清单，全部失败才报错。写错库名是调用方的错，一个都不跑、整次报错。
+    """
+    roots = [_known_kb(kbs, kb_id) for kb_id in kb_ids]
+
+    def one(kb_id: str, root: Path) -> _R | ToolError:
+        try:
+            return fn(_live_kb(kb_id, root))
+        except ToolError as exc:
+            return exc
+
+    with ThreadPoolExecutor(max_workers=min(len(kb_ids), workers)) as pool:
+        outcomes = dict(zip(kb_ids, pool.map(one, kb_ids, roots)))
+    failed: list[_KbFailure] = [
+        {"kb_id": k, "error": str(r)} for k, r in outcomes.items() if isinstance(r, ToolError)
+    ]
+    found = {k: r for k, r in outcomes.items() if not isinstance(r, ToolError)}
+    if not found:
+        raise ToolError("；".join(f"{f['kb_id']}：{f['error']}" for f in failed))
+    return found, failed
+
+
+@guard("search")
 def tool_search_kbs(
     query: object,
     limit: object,
@@ -253,24 +283,15 @@ def tool_search_kbs(
 ) -> SearchEnvelope:
     """在选定的库（不给即全部）里各自 `tool_search`，按库分组拼起来；`limit` 是每库的条数。
 
-    不跨库混排：BM25 的 IDF 按各库语料算，两库的分数不可比。一个库失败只进 `failed`；全部失败才报错。
+    不跨库混排：BM25 的 IDF 按各库语料算，两库的分数不可比。
     """
     chosen = list(dict.fromkeys(kb_ids)) if kb_ids else list(kbs)
-    roots = [_known_kb(kbs, kb_id) for kb_id in chosen]  # 写错库名是调用方的错，整次报错、不进 failed
-
-    def one(kb_id: str, root: Path) -> dict | ToolError:
-        try:
-            wiki = _live_kb(kb_id, root) / "wiki"
-            return dict(tool_search(query, limit, search_cache=search_cache, wiki=wiki))
-        except ToolError as exc:
-            return exc
-
-    with ThreadPoolExecutor(max_workers=min(len(chosen), _SEARCH_WORKERS)) as pool:
-        outcomes = dict(zip(chosen, pool.map(one, chosen, roots)))
-    failed = [{"kb_id": k, "error": str(r)} for k, r in outcomes.items() if isinstance(r, ToolError)]
-    found = {k: r for k, r in outcomes.items() if not isinstance(r, ToolError)}
-    if not found:
-        raise ToolError("；".join(f["error"] for f in failed))
+    found, failed = fan_out(
+        kbs,
+        chosen,
+        lambda root: tool_search(query, limit, search_cache=search_cache, wiki=root / "wiki"),
+        workers=_SEARCH_WORKERS,
+    )
     return {
         "ok": True,
         "query": next(iter(found.values()))["query"],
@@ -284,7 +305,7 @@ def tool_search_kbs(
 # ───────────────────────── 零 LLM 检索工具（无模型、可离线） ─────────────────────────
 
 
-@_guard("search")
+@guard("search")
 def tool_search(
     query: object, limit: object, *, search_cache: CorpusCache, wiki: Path
 ) -> dict[str, Any]:
@@ -354,7 +375,7 @@ def _resolve_page_name(root: Path, name: object) -> str:
     return rel
 
 
-@_guard("read_page")
+@guard("read_page")
 def tool_read_page(
     path: str | None = None, name: str | None = None, *, root: Path
 ) -> PageEnvelope:
@@ -384,7 +405,7 @@ def tool_read_page(
     }
 
 
-@_guard("list_pages")
+@guard("list_pages")
 def tool_list_pages(*, root: Path) -> PagesEnvelope:
     """非 config 页清单（≈ index.md 目录，但从磁盘 `iter_pages` 实时枚举，与 check/graph 同口径）。
 
@@ -404,7 +425,7 @@ def tool_list_pages(*, root: Path) -> PagesEnvelope:
     return {"pages": pages}
 
 
-@_guard("graph")
+@guard("graph")
 def tool_graph(*, root: Path) -> GraphEnvelope:
     """节点/边/stats（含 P3.5 社区若已落），复用 `graph_to_dict(build_graph(wiki))`。**只读，不写 `graph/`。**
 
@@ -413,7 +434,7 @@ def tool_graph(*, root: Path) -> GraphEnvelope:
     return graph_to_dict(build_graph(root / "wiki"))  # type: ignore[return-value]
 
 
-@_guard("health")
+@guard("health")
 def tool_health(*, root: Path) -> HealthEnvelope:
     """文件级结构体检（桩页 + index↔磁盘同步 + source 页原文），经 `pages.report_dict` 直接产 dict（决策P4.10-10）。
 
@@ -430,7 +451,7 @@ def tool_health(*, root: Path) -> HealthEnvelope:
     return out  # type: ignore[return-value]
 
 
-@_guard("lint")
+@guard("lint")
 def tool_lint(*, root: Path) -> ReportEnvelope:
     """图感知结构 lint（孤儿/断链/缺失实体），经 `pages.report_dict` 直接产 dict（决策P4.10-10）。"""
     report = run_lint(root / "wiki")
@@ -445,7 +466,7 @@ def tool_lint(*, root: Path) -> ReportEnvelope:
 # ───────────────────────── 唯一 LLM 工具 ask（复用 CLI query 只读子进程） ─────────────────────────
 
 
-@_guard("ask")
+@guard("ask")
 def tool_ask(
     question: str,
     model: str | None,
@@ -480,4 +501,4 @@ def tool_ask(
     )
     if not run_result.ok:
         raise ToolError(run_result.final_text or "Agentao 运行失败。")
-    return {"answer": run_result.final_text}
+    return {"answer": run_result.final_text, "failed": []}

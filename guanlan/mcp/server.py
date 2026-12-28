@@ -44,19 +44,21 @@ import functools
 import hmac
 import os
 import re
+import signal
+import threading
 from pathlib import Path
 
 import anyio
 from mcp.server.mcpserver import MCPServer
-from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 
-from .. import __version__
+from .. import __version__, stopscope
 from ..errors import EXIT_OK, GuanlanError
 from ..paths import require_kb_root
 from ..runtime import AgentRunner
 from ..search import CorpusCache
+from .crossask import tool_ask_kbs
 from .defaults import DEFAULT_HOST, DEFAULT_PORT, DEFAULT_TRANSPORT
 from .skills import GuanlanSkills, load_query_skill
 from .tools import (
@@ -70,7 +72,6 @@ from .tools import (
     SearchEnvelope,
     dir_label,
     pick_kb,
-    tool_ask,
     tool_graph,
     tool_health,
     tool_list_kbs,
@@ -137,7 +138,10 @@ _LIST_KBS_DESC = "列出本服务挂的知识库（`kb_id` 与名称）。只有
 # 只在挂了多个库时追加到说明里：单库客户端看到的文字不变。
 _MULTI_SEARCH = " 本服务挂了多个库：`kb_ids` 选要查的库，不给即查全部；`limit` 是每库条数，结果按库分组，查不了的库列在 `failed`。"
 _MULTI_ONE = " 本服务挂了多个库，必须用 `kb_id` 指定一个。"
-_MULTI_ASK = " 本服务挂了多个库，必须用 `kb_ids` 指定，目前一次只能给一个。"
+_MULTI_ASK = (
+    " 本服务挂了多个库，必须用 `kb_ids` 指定要问哪些。问多个时各库并行作答再汇总，引用写成 `[[库:页]]`；"
+    "问 N 个库要调 N+1 次模型。没查成的库列在 `failed`。"
+)
 
 # 库标识会写进引用 `[[库:页]]`，故不许含 `:`、`[`、`]`、空白等；`\w` 含中文。
 _KB_ID_RE = re.compile(r"[\w.-]+")
@@ -272,19 +276,19 @@ def build_mcp(
         async def ask(
             question: str, model: str | None = None, kb_ids: list[str] | None = None
         ) -> AskEnvelope:
-            chosen = list(dict.fromkeys(kb_ids or [""]))
-            if len(chosen) > 1:
-                raise ToolError("ask 目前一次只能问一个知识库；跨库请用 `search` + `read_page` 自行综合。")
             # ask 子进程可数十秒，须卸 to_thread——否则一次 ask 饿死并发廉价 search（决策P4.10-15）。
-            # model（工具入参）or startup_model（启动 --model）or None，在 tool_ask 内解析（决策P4.10-5）。
-            return await on_kb(
-                tool_ask,
-                chosen[0],
-                question,
-                model,
-                startup_model=startup_model,
-                runner=runner,
-                search_cache=cache,  # 宿主召回复用 server 级（已预热的）cache，免每问全库冷算
+            # model（工具入参）or startup_model（启动 --model）or None，在 crossask / tool_ask 内解析（决策P4.10-5）。
+            return await anyio.to_thread.run_sync(
+                functools.partial(
+                    tool_ask_kbs,
+                    question,
+                    model,
+                    kb_ids,
+                    kbs=kbs,
+                    startup_model=startup_model,
+                    runner=runner,
+                    search_cache=cache,  # 宿主召回复用 server 级（已预热的）cache，免每问全库冷算
+                )
             )
 
     return mcp
@@ -449,7 +453,41 @@ def _serve_http(
 
     app = _build_http_app(mcp, host=host, allowed_hosts=allowed_hosts, token=token)
     # log_level=warning：与 stdio 分支 build_mcp 的 MCPServer log_level 同调，压掉 uvicorn 每请求 INFO。
-    uvicorn.run(app, host=host, port=port, log_level="warning")
+    # 不用 `uvicorn.run`：它停服时先等请求做完，而跨库 `ask` 的子进程收不到终端的 Ctrl+C，会一直等到时限。
+    # 故停服信号一到就停掉它们；其余收尾与 `uvicorn.run` 相同。
+    class _Server(uvicorn.Server):
+        def handle_exit(self, sig, frame):
+            stopscope.stop_limited(0)  # 只置标志、不等：各工作线程自己结束子进程
+            super().handle_exit(sig, frame)
+
+    server = _Server(uvicorn.Config(app, host=host, port=port, log_level="warning"))
+    try:
+        server.run()
+    except KeyboardInterrupt:
+        pass
+    if not server.started:
+        raise SystemExit(3)  # 与 uvicorn 的 STARTUP_FAILURE 相同
+
+
+def _stop_children_on_kill() -> None:
+    """收到 SIGTERM / SIGHUP 时先停掉跨库 `ask` 的子进程，再按默认方式退出（P4.38）。
+
+    stdio 客户端断开时终止的是本服务的进程组，而跨库的 Agentao 子进程各在自己的会话里、收不到。
+    客户端通常只等 2 秒就改发 SIGKILL，故最多等 1.5 秒。http 下 SIGTERM / SIGINT 由 `_serve_http` 处理。
+    """
+    if threading.current_thread() is not threading.main_thread():
+        return  # 只有主线程能装信号处理
+
+    def handler(signum: int, _frame: object) -> None:
+        stopscope.stop_limited(1.5)
+        signal.signal(signum, signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
+
+    for name in ("SIGTERM", "SIGHUP"):
+        sig = getattr(signal, name, None)
+        # 只接管默认处置：`nohup` 继承来的「忽略」照旧忽略。
+        if sig is not None and signal.getsignal(sig) is signal.SIG_DFL:
+            signal.signal(sig, handler)
 
 
 def serve_mcp(
@@ -527,6 +565,7 @@ def serve_mcp(
         search_cache=cache,
         allow_ask=(transport == "stdio" or allow_ask),
     )
+    _stop_children_on_kill()
     if transport == "stdio":
         mcp.run(transport="stdio")
     else:  # http：全部传输/绑定/鉴权接线在 serve_mcp（§4），build_mcp 不参与。

@@ -44,7 +44,7 @@ uv run guanlan -C /tmp/demo convert 报告.pdf  # P5.2: multi-format → raw/<sl
 uv run guanlan -C /tmp/demo import 书.pdf    # P4.30 (P4.32: a directory = one batch task, confirmed once): one-click import — parse → normalize → split → confirm → land raw/ → serial ingest (task manifest in workspace/tasks/; --dry-run / --yes / --overwrite / --resume / --status / --cancel / --json / --flash (P5.6: quick-capture every part, mode fixed at confirm); when the book has a TOC, heading levels follow it, and the TOC is reviewed once by the model via a read-only Agentao run — --dry-run included — unless --no-toc-review)
 uv run guanlan -C /tmp/demo web --no-browser   # P4: optional local Web host (needs guanlan-wiki[web]; 127.0.0.1 only)
 uv run guanlan -C /tmp/demo mcp          # P4.10/P4.17: optional read-only MCP server (stdio; --transport http for Streamable HTTP) (needs guanlan-wiki[mcp])
-uv run guanlan mcp --kb a=/tmp/kb1 --kb b=/tmp/kb2  # P4.38: one MCP server over several KBs (exclusive with -C); search across them, read by kb_id
+uv run guanlan mcp --kb a=/tmp/kb1 --kb b=/tmp/kb2  # P4.38: one MCP server over several KBs (exclusive with -C); search or ask across them, read by kb_id
 uv run guanlan -C /tmp/demo im --platform weixin --allow-user <id>   # P4.21: optional IM host (read-only, no listening port; needs guanlan-wiki[im-weixin] or [im-feishu])
 #   └─ P4.21.1: --log-level {warning,info,debug} scopes to guanlan's own loggers only (cannot enable third-party SDK DEBUG, which would print message bodies)
 uv run guanlan im-identify --platform feishu    # P4.21: zero-LLM, NEVER replies, time-boxed — prints the full inbound IDs you need for --allow-user
@@ -53,7 +53,7 @@ uv run guanlan install-skill             # copy the bundled skills (guanlan-wiki
 uv run pytest                            # run all tests
 uv run pytest tests/test_web.py          # P4 Web host tests (skipped if guanlan-wiki[web] absent)
 uv run pytest tests/test_mcp.py          # P4.10 MCP host tests (skipped if guanlan-wiki[mcp] absent)
-uv run pytest tests/test_mcp_multikb.py  # P4.38 several KBs in one MCP server (kb_id selection, grouped search, partial failure)
+uv run pytest tests/test_mcp_multikb.py  # P4.38 several KBs in one MCP server (kb_id selection, grouped search, partial failure, cross-KB ask: citation check, fallback, timeout)
 uv run pytest tests/test_web_tasks.py    # P4.33 background task center (TaskStore, /api/tasks, restart recovery, retention, cancel + rollback)
 uv run pytest tests/test_pgroup.py tests/test_web_writeblock.py  # P4.33 §4.6 leftover Agent process groups (real `sleep` groups; POSIX only): probe, runtime spawn hook, startup probe, write block / recheck / release
 uv run pytest tests/test_doctor.py        # P4.34 Web checkup aggregation (/api/doctor: grouping, broken-link dedup, counts; §6.1 quote deep check /api/doctor/quotes; §6.2 index fix = `reindex` task kind)
