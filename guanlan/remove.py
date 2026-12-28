@@ -41,6 +41,7 @@ from .rawio import (  # slug 归一 + 逐字读写（避免半写、不静默改
     detect_eol,
     dump_frontmatter,
     find_source_page,
+    linked_source_page,
     normalize_basename,
     raw_slug,
     read_text_verbatim,
@@ -394,7 +395,10 @@ def run_remove_result(root: Path, slug: str) -> RemovePlan:
     raw_rel, page_slug = _resolve_target(root, slug)
     # 摘要页经链接指到别处：照常移动会把知识库以外的文件移进 .trash/。
     page = root / "wiki" / "sources" / f"{page_slug}.md"
-    for p in (page.parent, page):
+    linked = [page.parent, page]
+    if raw_rel is not None and not page.exists():  # 按点折横杠 / 原文件名逐字命名的页也可能是链接
+        linked.append(linked_source_page(page.parent, PurePosixPath(raw_rel).stem) or page)
+    for p in linked:
         if is_link(p):
             raise ValueError(f"{p.relative_to(root).as_posix()} 是链接，不能撤回；请换成普通文件或真实目录后重试。")
     relocate = _locate(root, raw_rel, page_slug)

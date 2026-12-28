@@ -219,6 +219,34 @@ def test_hidden_linked_directory_is_not_reported(kb: Path):
     assert run_check(kb / "wiki").ok
 
 
+def test_remove_refuses_linked_page_named_after_raw_file(kb: Path):
+    """摘要页按原文件名逐字命名（不是 slug 形）时同样认得出是链接。"""
+    raw = kb / "raw/报告（2024）.md"
+    raw.write_text("# x\n", encoding="utf-8")
+    (kb / "wiki/sources/报告（2024）.md").symlink_to(_outside(kb))
+    assert main(["-C", str(kb), "remove", "报告（2024）", "--yes"]) == EXIT_USAGE
+    assert raw.is_file()
+
+
+@pytest.mark.parametrize("what", ["page", "dir"])
+def test_batch_remove_refuses_linked_source(kb: Path, what: str):
+    """按原件撤回全部分卷：任一卷的摘要页是链接就整批拒绝，同单篇撤回。"""
+    from guanlan.remove_batch import BatchError, GroupKey, build_batch_plan
+
+    (kb / "raw/book").mkdir()
+    for i in (1, 2):
+        text = f"---\ntitle: b\nsplit: {{parent: book, index: {i}, total: 2}}\n---\n\n正文\n"
+        (kb / f"raw/book/b-{i}.md").write_text(text, encoding="utf-8")
+    sources, out = kb / "wiki/sources", _outside(kb)
+    if what == "page":
+        (sources / "b-1.md").symlink_to(out)
+    else:
+        sources.rmdir()
+        sources.symlink_to(out.parent, target_is_directory=True)
+    with pytest.raises(BatchError, match="是链接"):
+        build_batch_plan(kb, GroupKey(raw_dir="raw/book", parent="book"))
+
+
 @pytest.mark.parametrize("what", ["page", "dir"])
 def test_remove_refuses_linked_source(kb: Path, what: str, capsys):
     """摘要页经链接指到库外：撤回报错，原文、链接、库外文件都不动。"""
