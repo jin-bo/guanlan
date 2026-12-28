@@ -50,6 +50,40 @@ guanlan -C my-wiki mcp --transport http \
 - **Stateless**: HTTP runs in stateless mode (no `Mcp-Session-Id`, no event replay).
 - **TLS is external**: the server itself only speaks plaintext HTTP; for cross-machine encryption put a reverse proxy (caddy/nginx) or SSH tunnel in front to terminate TLS and forward to `127.0.0.1:8766`.
 
+### Health check and logs
+
+`GET /healthz` is for monitors and load balancers, and needs **no token**:
+
+| Situation | Response |
+|---|---|
+| Every KB is readable | `200 ok` |
+| Any KB is unreadable, or the check takes over 5 seconds | `503 unavailable` |
+| `Host` / `Origin` not in the allowlist | `421` / `403`, same as `/mcp` |
+
+- This is a **readiness** check, not a liveness check: with several KBs, one bad KB makes the whole service report 503 although the others still answer. Don't restart automatically on it; a restart can't fix an unreadable directory.
+- The response doesn't say which KB failed; the log does. Only `GET /healthz` skips the token.
+- It only checks that the directories are readable, not that the model works.
+
+The HTTP server logs to **stderr**, one line per event (under systemd: `journalctl -u <service>`). Messages are in Chinese; the `key=value` fields are stable:
+
+```
+2026-12-28 10:00:00 INFO MCP 服务已启动 http://127.0.0.1:8766/mcp 知识库 2 个
+2026-12-28 10:03:12 WARNING 单库失败 tool=search kb=standards kind=kb_unavailable ms=1
+2026-12-28 10:05:40 WARNING 工具失败 tool=ask kb=policies kind=agent_failed detail=runtime_error ms=8123
+```
+
+| `kind` | Meaning |
+|---|---|
+| `bad_request` | The caller passed a wrong argument, KB id or page name (INFO; all others are WARNING) |
+| `kb_unavailable` | The KB directory can't be read |
+| `agent_failed` | `ask` got no answer; `detail=agentao_not_found` means `agentao` is not on the service's `PATH` |
+| `timeout` | This KB exceeded the time limit in a cross-KB `ask` |
+| `merge_failed` | Merging a cross-KB `ask` failed; answers were returned per KB |
+| `all_failed` | Every selected KB failed (each also has its own line) |
+| `internal` | Unexpected exception; `detail` is its class name |
+
+When only some KBs fail the call still succeeds, but each failed KB is logged. Questions, raw error text and tokens are **never** logged here. Details of `ask` are in `<kb>/agentao.log` (or `~/.agentao/agentao.log` when the KB is read-only); that file holds full questions and answers, so restrict access to it.
+
 ## One server, several knowledge bases
 
 Use the repeatable `--kb ID=DIR` instead of `-C` (they can't be combined). It works over stdio and HTTP:

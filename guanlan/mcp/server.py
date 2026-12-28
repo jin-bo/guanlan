@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import functools
 import hmac
+import logging
 import os
 import re
 import signal
@@ -60,6 +61,7 @@ from ..runtime import AgentRunner
 from ..search import CorpusCache
 from .crossask import tool_ask_kbs
 from .defaults import DEFAULT_HOST, DEFAULT_PORT, DEFAULT_TRANSPORT
+from .oplog import HEALTHZ_PATH, Readiness, observe, stderr_log
 from .skills import GuanlanSkills, load_query_skill
 from .tools import (
     AskEnvelope,
@@ -79,9 +81,12 @@ from .tools import (
     tool_lint,
     tool_read_page,
     tool_search_kbs,
+    unreadable_kbs,
 )
 
 __all__ = ["build_mcp", "serve_mcp"]
+
+_logger = logging.getLogger(__name__)
 
 # 帮助客户端区分「服务端」与「Tool 注入」反向（决策P4.10-6，§7 方向不混）。
 _INSTRUCTIONS = (
@@ -171,6 +176,14 @@ def parse_kbs(specs: list[str]) -> dict[str, Path]:
     return kbs
 
 
+def _as_kbs(root: Path | dict[str, Path]) -> dict[str, Path]:
+    """单个库根或 `{kb_id: 库根}` → 后者，路径已 resolve；单个库根的 `kb_id` 取目录名。"""
+    if isinstance(root, dict):
+        return {kb_id: Path(p).resolve() for kb_id, p in root.items()}
+    single = Path(root).resolve()
+    return {dir_label(single) or "kb": single}
+
+
 def build_mcp(
     root: Path | dict[str, Path],
     *,
@@ -194,11 +207,7 @@ def build_mcp(
     # 归一化根（决策P4.10-9）：`_safe_wiki_file` 内部 `.resolve()` 后做 `relative_to(root)`——root
     # 未 resolve 时（如 macOS /var→/private/var 符号链接、或直建测试传相对路径）会 ValueError。
     # serve_mcp 经 require_kb_root 已 resolve，这里对**直建调用**再兜一层，保 read_page 路径口径稳定。
-    if isinstance(root, dict):
-        kbs = {kb_id: Path(p).resolve() for kb_id, p in root.items()}
-    else:
-        single = Path(root).resolve()
-        kbs = {dir_label(single) or "kb": single}
+    kbs = _as_kbs(root)
     multi = len(kbs) > 1
     cache = search_cache if search_cache is not None else CorpusCache()
     startup_model = model  # 闭包捕获启动 --model：ask 工具的 `model` 入参会同名遮蔽，须先存别名。
@@ -224,6 +233,14 @@ def build_mcp(
     # worker thread，但我们保留显式卸载：零行为风险，且 ask 的慢子进程仍须自己控）；返回类型注解
     # （TypedDict）驱动 SDK 自动生成 output schema → structuredContent + JSON 文本块兜底（决策P4.10-10）。
 
+    async def in_thread(name: str, chosen: list[str] | None, fn):
+        """在工作线程里跑工具，失败时记一行日志（#300）。调用方乱填的库标识不进日志。"""
+        picked = [k for k in dict.fromkeys(chosen or ()) if k]  # 去重：重复的标识不能把日志行撑长
+        if not picked and (name == "search" or not multi):  # 不给即全部 / 唯一的那个
+            picked = list(kbs)
+        known = [k for k in picked if k in kbs]
+        return await anyio.to_thread.run_sync(lambda: observe(name, known, fn))
+
     @mcp.tool(name="list_kbs", description=_LIST_KBS_DESC, annotations=_READ_ONLY)
     async def list_kbs() -> KbsEnvelope:
         return tool_list_kbs(kbs=kbs)
@@ -232,17 +249,17 @@ def build_mcp(
         name="search", description=_SEARCH_DESC + (_MULTI_SEARCH if multi else ""), annotations=_READ_ONLY
     )
     async def search(query: str, limit: int = 10, kb_ids: list[str] | None = None) -> SearchEnvelope:
-        return await anyio.to_thread.run_sync(
-            functools.partial(tool_search_kbs, query, limit, kb_ids, kbs=kbs, search_cache=cache)
+        return await in_thread(
+            "search",
+            kb_ids,
+            functools.partial(tool_search_kbs, query, limit, kb_ids, kbs=kbs, search_cache=cache),
         )
 
     one = _MULTI_ONE if multi else ""
 
-    async def on_kb(tool, chosen: str, *args, **kwargs):
+    async def on_kb(name: str, tool, chosen: str, *args, **kwargs):
         """在工作线程里选库并跑单库工具：选库要探目录，库在网络盘上卡住时不能拖住事件循环。"""
-        return await anyio.to_thread.run_sync(
-            lambda: tool(*args, root=pick_kb(kbs, chosen), **kwargs)
-        )
+        return await in_thread(name, [chosen], lambda: tool(*args, root=pick_kb(kbs, chosen), **kwargs))
 
     @mcp.tool(name="read_page", description=_READ_PAGE_DESC + one, annotations=_READ_ONLY)
     async def read_page(
@@ -253,6 +270,7 @@ def build_mcp(
         # 列表/对象/布尔/null 就替换原值——`name="[[2024]]"` 会变成列表、`name="null"` 会变成 None。
         # 故用空串表「未提供」（代价：`path=""` 从「越界」改报「须恰好提供一个」，两者都是错误返回）。
         return await on_kb(
+            "read_page",
             tool_read_page,
             kb_id,
             path or None,
@@ -263,19 +281,19 @@ def build_mcp(
 
     @mcp.tool(name="list_pages", description=_LIST_PAGES_DESC + one, annotations=_READ_ONLY)
     async def list_pages(kb_id: str = "") -> PagesEnvelope:
-        return await on_kb(tool_list_pages, kb_id)
+        return await on_kb("list_pages", tool_list_pages, kb_id)
 
     @mcp.tool(name="graph", description=_GRAPH_DESC + one, annotations=_READ_ONLY)
     async def graph(kb_id: str = "") -> GraphEnvelope:
-        return await on_kb(tool_graph, kb_id)
+        return await on_kb("graph", tool_graph, kb_id)
 
     @mcp.tool(name="health", description=_HEALTH_DESC + one, annotations=_READ_ONLY)
     async def health(kb_id: str = "") -> HealthEnvelope:
-        return await on_kb(tool_health, kb_id)
+        return await on_kb("health", tool_health, kb_id)
 
     @mcp.tool(name="lint", description=_LINT_DESC + one, annotations=_READ_ONLY)
     async def lint(kb_id: str = "") -> ReportEnvelope:
-        return await on_kb(tool_lint, kb_id)
+        return await on_kb("lint", tool_lint, kb_id)
 
     # `ask` 是唯一 LLM 工具：stdio 恒注册（allow_ask=True）；http 默认不注册（决策P4.17-6）——
     # 任意能连到端口的客户端都能触发付费 LLM 子进程 = 成本/DoS 放大 + 子进程写探问放大，故须
@@ -290,7 +308,9 @@ def build_mcp(
         ) -> AskEnvelope:
             # ask 子进程可数十秒，须卸 to_thread——否则一次 ask 饿死并发廉价 search（决策P4.10-15）。
             # model（工具入参）or startup_model（启动 --model）or None，在 crossask / tool_ask 内解析（决策P4.10-5）。
-            return await anyio.to_thread.run_sync(
+            return await in_thread(
+                "ask",
+                kb_ids,
                 functools.partial(
                     tool_ask_kbs,
                     question,
@@ -300,7 +320,7 @@ def build_mcp(
                     startup_model=startup_model,
                     runner=runner,
                     search_cache=cache,  # 宿主召回复用 server 级（已预热的）cache，免每问全库冷算
-                )
+                ),
             )
 
     return mcp
@@ -384,6 +404,9 @@ class _BearerTokenMiddleware:
     P4.17 唯一的鉴权代码（决策P4.17-2），约十余行：**明确不引** OAuth / resource-server 元数据 / scope /
     用户模型 / token 轮换（那些是 E2）。非 http scope（lifespan / websocket）**原样透传**——保住
     `streamable_http_app()` 的 lifespan（`session_manager.run()`）不被这层拦掉。
+
+    唯一的例外是 `GET /healthz`（决策P4.17-12）：路径与方法都逐字相等才免 token，其余（含 HEAD、尾斜杠）照旧要。
+    它仍会走到内层路由，在那里过 Host / Origin 校验。
     """
 
     def __init__(self, app, token: str) -> None:
@@ -391,7 +414,9 @@ class _BearerTokenMiddleware:
         self._token = token.encode()  # serve_mcp 已 strip；此处只存凭据本体、scheme 单独判。
 
     async def __call__(self, scope, receive, send) -> None:
-        if scope.get("type") != "http":
+        if scope.get("type") != "http" or (
+            scope.get("method") == "GET" and scope.get("path") == HEALTHZ_PATH
+        ):
             await self._app(scope, receive, send)
             return
         presented = b""
@@ -429,6 +454,7 @@ def _build_http_app(
     host: str,
     allowed_hosts: list[str] | None,
     token: str | None,
+    kbs: dict[str, Path] | None = None,
 ):
     """配置 http 姿态（无状态 + DNS-rebinding 白名单）并返回（按需裹 token 闸的）ASGI app。
 
@@ -442,10 +468,20 @@ def _build_http_app(
     返回的 Starlette app **自带** `lifespan=session_manager.run()`（v2 与 v1 同）——故 `_serve_http` 直接
     `uvicorn.run(app)` 即可；迁移指南里"宿主须自己进 `session_manager.run()`"只针对把它 mount 进别的
     ASGI 宿主，我们不 mount。
+
+    `kbs`：给了就挂上探活端点 `GET /healthz`（#300），检查这些库读不读得到。
     """
+    security = _http_security(host, allowed_hosts)  # 决策P4.17-5
+    if kbs is not None:
+        ready = Readiness(functools.partial(unreadable_kbs, kbs), security)
+
+        @mcp.custom_route(HEALTHZ_PATH, methods=["GET"], include_in_schema=False)
+        async def healthz(request):
+            return await ready(request)
+
     app = mcp.streamable_http_app(
         stateless_http=True,  # 决策P4.17-7：无 Mcp-Session-Id、无事件重放
-        transport_security=_http_security(host, allowed_hosts),  # 决策P4.17-5
+        transport_security=security,
         host=host,
     )
     if token is not None:
@@ -460,23 +496,31 @@ def _serve_http(
     port: int,
     allowed_hosts: list[str] | None,
     token: str | None,
+    kbs: dict[str, Path] | None = None,
 ) -> None:  # pragma: no cover - 真起 uvicorn 阻塞长驻，单测走 _build_http_app + 线程内起服
     import uvicorn
 
-    app = _build_http_app(mcp, host=host, allowed_hosts=allowed_hosts, token=token)
+    app = _build_http_app(mcp, host=host, allowed_hosts=allowed_hosts, token=token, kbs=kbs)
     # log_level=warning：与 stdio 分支 build_mcp 的 MCPServer log_level 同调，压掉 uvicorn 每请求 INFO。
     # 不用 `uvicorn.run`：它停服时先等请求做完，而跨库 `ask` 的子进程收不到终端的 Ctrl+C，会一直等到时限。
     # 故停服信号一到就停掉它们；其余收尾与 `uvicorn.run` 相同。
     class _Server(uvicorn.Server):
+        async def startup(self, sockets=None):
+            await super().startup(sockets=sockets)  # 端口被占等在这里就退出，走不到下一行
+            _logger.info(
+                "MCP 服务已启动 http://%s:%d/mcp 知识库 %d 个", _host_label(host), port, len(kbs or ())
+            )
+
         def handle_exit(self, sig, frame):
             stopscope.stop_limited(0)  # 只置标志、不等：各工作线程自己结束子进程
             super().handle_exit(sig, frame)
 
     server = _Server(uvicorn.Config(app, host=host, port=port, log_level="warning"))
-    try:
-        server.run()
-    except KeyboardInterrupt:
-        pass
+    with stderr_log():
+        try:
+            server.run()
+        except KeyboardInterrupt:
+            pass
     if not server.started:
         raise SystemExit(3)  # 与 uvicorn 的 STARTUP_FAILURE 相同
 
@@ -581,5 +625,5 @@ def serve_mcp(
     if transport == "stdio":
         mcp.run(transport="stdio")
     else:  # http：全部传输/绑定/鉴权接线在 serve_mcp（§4），build_mcp 不参与。
-        _serve_http(mcp, host=host, port=port, allowed_hosts=allowed_host, token=token)
+        _serve_http(mcp, host=host, port=port, allowed_hosts=allowed_host, token=token, kbs=_as_kbs(target))
     return EXIT_OK

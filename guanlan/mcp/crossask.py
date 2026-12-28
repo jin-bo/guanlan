@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from ..citations import CitationResolver, Ref, parse_refs
 from ..pages import WIKILINK_RE, _mask_fenced_blocks, _split_md_lines, link_stem
 from ..runtime import AgentRunner, run_agent_task
 from ..search import CorpusCache
+from .oplog import ToolFault, log_failure
 from .tools import AskEnvelope, Citation, ask_answer, fan_out, guard, pick_kb, tool_ask
 
 __all__ = ["tool_ask_kbs"]
@@ -103,8 +105,13 @@ def _sections(answers: dict[str, str]) -> str:
 def _merge(
     question: str, answers: dict[str, str], *, root: Path, model: str | None, runner: AgentRunner | None
 ) -> str | None:
-    """调一次模型汇总；失败、超时、引用对不上都返回 None。"""
-    with stopscope.time_limit(ASK_TIMEOUT_S):
+    """调一次模型汇总；失败、超时、引用对不上都记一行日志、返回 None。"""
+    started = time.monotonic()
+
+    def give_up(reason: str | None) -> None:
+        log_failure("汇总失败，已按库分列", "ask", answers, "merge_failed", reason, started)
+
+    with stopscope.time_limit(ASK_TIMEOUT_S) as expired:
         try:
             res = run_agent_task(
                 MERGE_PROMPT.format(question=question, answers=_sections(answers)),
@@ -115,15 +122,15 @@ def _merge(
                 max_iterations=MERGE_MAX_ITERATIONS,
                 runner=runner,
             )
-        except Exception:  # noqa: BLE001 —— 汇总是最后一步，任何失败都退回分段答案
-            return None
+        except Exception as exc:  # noqa: BLE001 —— 汇总是最后一步，任何失败都退回分段答案
+            return give_up("timeout" if expired.is_set() else type(exc).__name__)
     text = res.final_text.strip()
     if not res.ok or not text:
-        return None
+        return give_up(res.error_type if not res.ok else "empty_answer")
     known = set().union(*map(_citations, answers.values()))
     used = _citations(text)
     # 有引用可用却一条没留，也算对不上：答案无从核对。
-    return text if used <= known and (used or not known) else None
+    return text if used <= known and (used or not known) else give_up("bad_citations")
 
 
 @guard("ask")
@@ -142,7 +149,7 @@ def tool_ask_kbs(
     与 `search` 不同，多库时不给 `kb_ids` 是报错而不是全问：每个库都要调模型，费用由调用方明确选。
     """
     if not isinstance(question, str) or not question.strip():
-        raise ToolError("question 不能为空（含纯空白）。")
+        raise ToolFault("question 不能为空（含纯空白）。", "bad_request")
     common = {"startup_model": startup_model, "runner": runner, "search_cache": search_cache}
     chosen = list(dict.fromkeys(kb_ids or [""]))
     if len(chosen) == 1:
@@ -155,10 +162,10 @@ def tool_ask_kbs(
                 return ask_answer(question, model, root=root, **common)
             except ToolError:
                 if expired.is_set():
-                    raise ToolError(f"超过 {ASK_TIMEOUT_S:g} 秒没有答完，已停止。") from None
+                    raise ToolFault(f"超过 {ASK_TIMEOUT_S:g} 秒没有答完，已停止。", "timeout") from None
                 raise
 
-    found, failed = fan_out(kbs, chosen, ask_one, workers=ASK_WORKERS)
+    found, failed = fan_out(kbs, chosen, ask_one, tool="ask", workers=ASK_WORKERS)
     answers = {kb_id: _tag_citations(text, kb_id) for kb_id, text in found.items()}
     if len(answers) == 1:
         texts = answers.values()
