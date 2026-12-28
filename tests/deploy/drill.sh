@@ -154,6 +154,7 @@ expect "正常停服不算失败" "$(systemctl is-failed guanlan-mcp || true)" i
 sudo systemd-run --quiet --unit=guanlan-moved -p Type=exec --uid=guanlan --working-directory=/ \
   --setenv=GUANLAN_KB_LOCK_TOKEN=0123456789abcdef sleep 600
 refuses "Agent 的子进程还在时恢复" "请先停掉这些观澜进程" script restore "$backup"
+refuses "加了 --ignore-running，Agent 的子进程还在时恢复" "请先停掉这些观澜进程" script restore "$backup" --ignore-running
 sudo systemctl stop guanlan-moved
 refuses "库还在时恢复" "本脚本不覆盖" script restore "$backup"
 sudo rm -rf $KB $WEB_KB

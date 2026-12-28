@@ -19,7 +19,7 @@ usage() {
 选项：
   --jobs-home DIR   前像根目录；服务设了 GUANLAN_JOBS_HOME 时必须给同一个值（默认 <属主主目录>/.guanlan/jobs）
   --owner USER      仅 restore：恢复后的属主（默认沿用备份时的用户名）
-  --ignore-running  正在运行的观澜服务用的是别的知识库，确认与本次无关
+  --ignore-running  正在运行的观澜服务用的是别的知识库，确认与本次无关（会写库的 Agent 仍会检查）
 USAGE
   exit 2
 }
@@ -156,10 +156,9 @@ restore() {
   [ -n "$jobs_home" ] || jobs_home=$(home_of "$owner")/.guanlan/jobs
   jobs=$jobs_home/$key
 
-  if [ -z "$ignore_running" ]; then
-    busy=$(running 'web|im|mcp|import|ingest|query|heal|audit|convert|reindex|remove|repair|trash|gc|graph'; running_agents)
-    [ -z "$busy" ] || die "请先停掉这些观澜进程再恢复："$'\n'"$busy"
-  fi
+  # --ignore-running 只放过服务，残留的 Agent 照查（同备份）：它按绝对路径写，会写进恢复出来的库。
+  busy=$([ -n "$ignore_running" ] || running 'web|im|mcp|import|ingest|query|heal|audit|convert|reindex|remove|repair|trash|gc|graph'; running_agents)
+  [ -z "$busy" ] || die "请先停掉这些观澜进程再恢复："$'\n'"$busy"
   # 只恢复到原路径：前像按路径找，换了路径，中断的 Web 任务就不能回滚。
   [ "$(realpath -m "$kb")" = "$kb" ] || die "$kb 在本机经过符号链接，请让它是真实路径。"
   [ ! -e "$kb" ] || die "$kb 已存在；请先把它移到别处，本脚本不覆盖。"
