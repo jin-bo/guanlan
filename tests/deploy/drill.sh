@@ -121,7 +121,14 @@ wait_for "残留的 Agent 已结束" bash -c '! pgrep -f "agentao ru[n]"'
 step "备份（MCP 照常运行）"
 files() { sudo find $KB/raw $KB/wiki $KB/workspace -type f -printf '%p %T@ %s %m %u\n' | sort | sha256sum; }
 original=$(files)
+refuses "备份放在库里" "不能放在知识库里面" script backup $KB $KB/backups
+sudo test ! -e $KB/backups || fail "拒绝备份却在库里留下了目录"
+# 正在回答的 `ask` 会起库里配的外部 MCP server，工作目录也是库：不该当成残留的 Agent
+sudo systemd-run --quiet --unit=guanlan-ask-child -p Type=exec --uid=guanlan --gid=guanlan --working-directory=$KB \
+  bash -c 'sleep 600; :' guanlan mcp --transport http
+wait_for "MCP 的子进程已在库里运行" pgrep -u guanlan -x sleep
 script backup $KB $BACKUPS
+sudo systemctl stop guanlan-ask-child
 healthy 200 || fail "备份影响了 MCP"
 backup=$(sudo bash -c "ls -d $BACKUPS/kb-*")
 web_backup=$(sudo bash -c "ls -d $BACKUPS/web-kb-*")

@@ -36,14 +36,21 @@ running_agents() {
 }
 
 # 观澜被强杀后，它起的 Agent（以及 Agent 起的 shell）在另一个会话里，可能还活着、还在写库，而库锁已随观澜释放。
-# 它们的工作目录都在库里，据此列出属主名下的这类进程；只读问答和 MCP 服务不算。
+# 它们的工作目录都在库里，据此列出属主名下的这类进程；只读问答和 MCP 服务不算，
+# 它们起的子进程（如库里配的外部 MCP server，工作目录也是库）也不算，所以要沿父进程往上看。
 writers() {
-  local pids pid cmd
+  local pids pid cmd up
   pids=$(pgrep -u "$owner") || [ $? -eq 1 ] || die "pgrep 出错，无法确认有没有残留的 Agent。"
   for pid in $pids; do
     case $(readlink "/proc/$pid/cwd" 2>/dev/null)/ in "$1"/*) ;; *) continue ;; esac
     cmd=$(tr '\0' ' ' 2>/dev/null <"/proc/$pid/cmdline") || continue # 刚退出
-    case $cmd in *'--permission-mode read-only'* | *guanlan*' mcp '*) continue ;; esac
+    up=$pid
+    while [ "${up:-0}" -gt 1 ]; do
+      case $(tr '\0' ' ' 2>/dev/null <"/proc/$up/cmdline") in
+        *'--permission-mode read-only'* | *guanlan*' mcp '*) continue 2 ;;
+      esac
+      up=$(sed -n 's/^PPid:[[:space:]]*//p' "/proc/$up/status" 2>/dev/null) || up='' # 刚退出：当作会写的
+    done
     printf '%s %.120s\n' "$pid" "$cmd"
   done
 }
@@ -71,9 +78,10 @@ backup() {
   owner=$(stat -c %U "$kb")
   [ "$(id -u)" -eq 0 ] || [ "$(id -un)" = "$owner" ] || die "请用 root 或 $owner 运行。"
 
-  mkdir -p "$2"
-  dest=$(realpath "$2")
+  dest=$(realpath -m "$2")
+  # 先判断再建：root 在库里建出的 0700 目录属主读不了，以后每次备份都会失败。
   case $dest/ in "$kb"/*) die "备份不能放在知识库里面。" ;; esac
+  mkdir -p "$dest"
   cd / # 属主可能进不了当前目录（如管理员的主目录），那样 find 会失败
 
   if [ -z "$ignore_running" ]; then
