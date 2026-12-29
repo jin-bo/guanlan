@@ -40,6 +40,7 @@ from ..graph import build_graph, graph_to_dict
 from ..health import run_health
 from ..lint import run_lint
 from ..pages import (
+    is_link,
     iter_pages,
     link_resolution_index,
     load_page,
@@ -245,7 +246,12 @@ def _live_kb(kb_id: str, root: Path) -> Path:
 
     用 `scandir` 真打开一次，不用 `is_dir()`：后者遇权限、挂载错误会抛 `OSError`（3.14 前），
     而目录在、却列不了时又返回真，随后 `rglob` 吞掉错误、得出空库。
+
+    `wiki/` 在运行中被换成链接同样算读不到（启动时由 `require_kb_root` 拦，#337）：宿主自己的检索、读页不经
+    agentao，不受 `read_paths` 限制，会跟着链接读到知识库以外。
     """
+    if is_link(root / "wiki"):
+        raise ToolFault(f"知识库 {kb_id} 当前读不到（wiki/ 是链接，不支持）。", "kb_unavailable")
     try:
         with os.scandir(root / "wiki"):
             pass

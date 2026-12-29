@@ -71,6 +71,23 @@ def test_single_kb_failure_logged_once(kbs, logged):
     ]
 
 
+def test_wiki_swapped_for_link_while_running(kbs, logged):
+    """服务运行中 `wiki/` 被换成链接：各工具报库读不到，不跟着链接检索、读页，也不调模型。"""
+    asked = []
+    mcp = build_mcp(kbs["甲"], runner=lambda *a, **k: asked.append(a))
+    wiki = kbs["甲"] / "wiki"
+    wiki.rename(kbs["甲"] / "旧wiki")
+    wiki.symlink_to(kbs["乙"] / "wiki", target_is_directory=True)
+    calls = {
+        "search": {"query": "采购"}, "ask": {"question": "采购"}, "read_page": {"name": "x"},
+        "list_pages": {}, "graph": {}, "health": {}, "lint": {},
+    }
+    for tool, args in calls.items():
+        assert _call(mcp, tool, args).is_error, tool
+    assert not asked
+    assert logged() == [("WARNING", f"工具失败 tool={t} kb=a kind=kb_unavailable") for t in calls]
+
+
 def test_success_is_silent(kbs, logged):
     assert not _call(build_mcp(kbs), "search", {"query": "采购"}).is_error
     assert logged() == []
