@@ -222,6 +222,10 @@ def test_cross_ask_merges_with_kb_tagged_citations(kbs):
     assert sorted(c[0] for c in calls) == sorted(["制度", "标准", "汇总"])  # N+1 次
     name, prompt, kw = calls[-1]
     assert name == "汇总" and kw["permission_mode"] == "read-only"
+    assert kw["read_paths"] == ()  # 汇总什么文件都不能读
+    for kb_id, _prompt, other in calls[:-1]:  # 各库只能读自己
+        assert kbs[kb_id].resolve() / "wiki" in other["read_paths"]
+        assert not any(kbs[k].resolve() in p.parents for k in kbs if k != kb_id for p in other["read_paths"])
     assert "[[制度:管理办法#一|办法]]" in prompt and "[[标准:管理办法#一|办法]]" in prompt
 
 

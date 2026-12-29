@@ -47,6 +47,8 @@ guanlan -C my-wiki mcp --transport http \
 - **非环回强制 token**:`--host` 非环回(如 `0.0.0.0`)时**必须**经 `--auth-token-env` 提供 bearer token,否则**拒绝启动**——绝不把无鉴权的 wiki 裸暴露到网络。token 只从环境变量读(空白 / 未设置一律拒启)。
 - **绑通配符须声明对外 Host**:绑 `0.0.0.0`/`::` 时必须用 `--allowed-host` 指明客户端连接用的域名 / IP,否则 DNS-rebinding 防护会拒掉所有远程请求(此情形直接拒启并提示,替代"起而不可达")。
 - **`ask` 默认不上网**:HTTP 下默认只暴露**七个零-LLM 工具**;`ask` 会拉起付费 LLM 子进程(成本 / DoS 面),须 `--allow-ask` 显式开。
+- **`ask` 只读知识库资料**:它的 Agent 只能读 `wiki/`、`raw/`、`AGENTAO.md`、`SCHEMA.md` 和问答所需技能,读不到 `.env`、日志、`workspace/`、库外文件,也不跟随 `raw/` 内部指向库外的链接(`raw/` 整体链接到库外存储照旧可用)。stdio 与 HTTP 相同。这个限制**不管外部 MCP 服务器**:Agentao 配置(`~/.agentao/mcp.json` 或 `<库>/.agentao/mcp.json`)里设了 `"trust": true` 的服务器,它的只读工具仍会执行。开放 `ask` 前请确认其中没有能读本机文件的。
+- **`ask` 能激活本机的其他技能**:包括 `~/.agentao/skills/` 里与知识库无关的。提问的人可能让模型说出这些技能的 `SKILL.md` 正文(技能目录里的其他文件读不到)。开放 `ask` 的机器上,不要在技能正文里写私密内容;有这种技能时,用单独的系统账号运行服务。
 - **无状态**:HTTP 走 stateless 模式(无 `Mcp-Session-Id`、无事件重放)。
 - **TLS 外置**:本体只出明文 HTTP;跨机加密请前置反代(caddy/nginx)或 SSH 隧道终止 TLS,转发到 `127.0.0.1:8766`。
 

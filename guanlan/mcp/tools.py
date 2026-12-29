@@ -50,6 +50,7 @@ from ..pages import (
     validate_page_arg,
 )
 from ..query import build_query_prompt
+from ..readscope import readable_paths
 from ..runtime import AgentRunner, run_agent_task
 from ..search import CorpusCache, search_result_dict
 from .oplog import ToolFault, log_error
@@ -551,7 +552,8 @@ def ask_answer(
 
     复用 CLI query 只读子进程路径（`run_agent_task(build_query_prompt(...),
     permission_mode="read-only")`，query.py 同款）：故 **P4-8 嵌入四坑不适用**（走子进程，与
-    heal/backfill 同理）、**无 session 状态**（单次无状态调用），与 `guanlan query` 字节同源。
+    heal/backfill 同理）、**无 session 状态**（单次无状态调用），与 `guanlan query` 同一提示。
+    与 CLI 不同的是限制了读取范围（`readable_paths`）：调用方可能在别的机器上，不该借提问读到库外文件。
 
     `model` = 工具入参 `or` 启动 `--model` `or None`（可解析到 None，由 Agentao 兜底；MCP 无 HTTP
     body，**不**照搬 Web 的 `body.model` 口径）。`run_agent_task` 把**所有**失败归一为
@@ -568,6 +570,7 @@ def ask_answer(
         working_directory=root,
         permission_mode="read-only",
         model=model or startup_model,
+        read_paths=readable_paths(root),
         runner=runner,
     )
     if not run_result.ok:

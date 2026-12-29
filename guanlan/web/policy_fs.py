@@ -34,11 +34,7 @@ from typing import Optional
 from agentao.capabilities.filesystem import FileSystem, LocalFileSystem
 
 from ..pages import is_link
-from ..skill import SKILL_NAME, _candidate_skill_roots
-
-# 只读问答会去读参考文件的技能：维护引擎，和答案里画图用的 flint。不放行整个 skills/，也不放行
-# `.agentao/tool-outputs/`：后者全库共用，会读到其他会话留下的内容。
-_READABLE_SKILLS = (SKILL_NAME, "flint-chart-author")
+from ..readscope import readable_paths, real_path
 
 
 @dataclass(frozen=True)
@@ -53,12 +49,6 @@ class _Rule:
     immutable: tuple[Path, ...]
     # 只读会话的可读范围（目录含其下全部内容），须是解析后的真实路径（见 `make_policy_fs`）；可写会话不看它
     readable: tuple[Path, ...] = ()
-
-
-def _real(path) -> Path:
-    """解析后的真实路径。不用 `Path.resolve`：Python 3.12 及以前它遇到链接环会抛 `RuntimeError`，库里有一个
-    环就会让整次搜索 / 列目录失败。"""
-    return Path(os.path.realpath(path))
 
 
 def _effective_target(raw: str, base: Path) -> Path:
@@ -206,7 +196,7 @@ class PolicyFileSystem:
         """
         if not self._limit_reads:
             return
-        real = _real(path)
+        real = real_path(path)
         if self._in_read_scope(real) or (listing and real == self._kb):
             return
         raise PermissionError("只读会话只能读取知识库资料（wiki/、raw/ 等），这个位置不在可读范围内")
@@ -217,10 +207,10 @@ class PolicyFileSystem:
         out = []
         for p in paths:
             if is_link(p) or p.name in ("", ".."):  # `is_link` 也认 Windows 目录联接
-                real = _real(p)
+                real = real_path(p)
             else:
                 if p.parent not in parents:
-                    parents[p.parent] = _real(p.parent)
+                    parents[p.parent] = real_path(p.parent)
                 real = parents[p.parent] / p.name
             if self._in_read_scope(real):
                 out.append(p)
@@ -287,18 +277,10 @@ def make_policy_fs(kb: Path, *, read_uploads: bool = False) -> PolicyFileSystem:
     """
     # `read_uploads`：只读会话也可读 `workspace/uploads/`（对话附件存在这里）。只有本地单用户 Web 传 True；整个目录
     # 共享、不按会话区分，故 `--reader` 与 IM 不开。
-    # `raw/` 或技能目录自身可以是链接（指向库外存储 / 开发目录），按真实位置放行，目标盘暂时没挂上也一样。`wiki/` 不会
-    # 是链接（`require_kb_root` 拒绝）；两份配置若被换成链接，不论指向文件还是目录都不跟随，免得借它读到别处。
-    real_kb = _real(kb)
-    skills = (root / name for root in _candidate_skill_roots(kb) for name in _READABLE_SKILLS)
-    uploads = (kb / "workspace" / "uploads",) if read_uploads else ()
+    uploads = (real_path(kb / "workspace" / "uploads"),) if read_uploads else ()
     rule = _Rule(
         immutable=(kb / "raw", kb / "AGENTAO.md"),
-        readable=(
-            *(_real(d) for d in (kb / "wiki", kb / "raw", *uploads, *skills)),
-            real_kb / "AGENTAO.md",
-            real_kb / "SCHEMA.md",
-        ),
+        readable=(*readable_paths(kb), *uploads),
     )
     return PolicyFileSystem(LocalFileSystem(), kb, rule)
 
