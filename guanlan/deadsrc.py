@@ -7,7 +7,8 @@
 ingest 只追加、不清旧项——失效项就一直挂着。撤回当时若页面已有其它来源，`remove` 会当场摘掉（`drop_slug`），
 这里补的是「先撤回、后补源」这条顺序。
 
-- **判据**：`check.source_resolves`，与 `sources.unresolved` 同一口径。
+- **判据**：`check.source_resolves`，与 `sources.unresolved` 同一口径；摘要页或 `wiki/sources/` 是链接的除外
+  （`check.source_behind_link`）：`check` 照报，但来源还在，不摘、不删页。
 - **只改 `sources`**：复用 `remove._drop_slugs_from_page`（frontmatter 重出、正文逐字不动、原子写、非 UTF-8 页跳过）。
   正文里对失效来源的 `[[slug]]` 与 `raw/<slug>.md:N` 引用不改，之后照常报断链 / 引文找不到出处（警告）。
 - **不摘**：全部来源都失效的页（摘完 `sources` 为空，等于抹掉出处——要从回收区恢复、删页或补源，人来定），
@@ -20,9 +21,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from .check import source_resolves
+from .check import source_behind_link, source_resolves
 from .gate import _trusted_sources
-from .pages import iter_pages, parse_frontmatter, split_frontmatter
+from .pages import is_wiki_file, iter_pages, parse_frontmatter, split_frontmatter
 from .remove import _drop_slugs_from_page
 
 __all__ = [
@@ -78,7 +79,8 @@ def plan_dead_sources(root: Path) -> list[DeadSources]:
         if fatal is not None or _trusted_sources(meta) is None:
             continue  # 坏 / 缺块、sources 非字符串列表：已是别的阻断违规，这里不碰
         slugs = _unique(list(meta["sources"]))
-        dead = [s for s in slugs if not source_resolves(wiki, s)]
+        # 摘要页是链接的来源没有失效，换成普通文件就能解析：不摘，也不算「全部来源都失效」
+        dead = [s for s in slugs if not source_resolves(wiki, s) and not source_behind_link(wiki, s)]
         if dead:
             live = [s for s in slugs if s not in dead]
             out.append(DeadSources(page=path.relative_to(root).as_posix(), dead=dead, live=live))
@@ -229,7 +231,7 @@ def plan_prune(root: Path, pages: list[str] | None = None) -> PrunePlan:
         chosen = [d for d in chosen if d.page in wanted]
     index_path = root / "wiki" / "index.md"
     lines: list[str] = []
-    if chosen and index_path.is_file():
+    if chosen and is_wiki_file(index_path.parent, index_path):
         _kept, lines = _prune_dangling(read_text_verbatim(index_path), _index_targets(chosen))
     return PrunePlan(pages=chosen, index_lines=lines, backlinks=_backlinks(root, chosen) if chosen else {})
 
@@ -307,7 +309,7 @@ def preview_prune(root: Path, items: list[DeadSources] | None = None) -> list[di
         return []
     index_path = root / "wiki" / "index.md"
     try:
-        text = read_text_verbatim(index_path) if index_path.is_file() else None
+        text = read_text_verbatim(index_path) if is_wiki_file(index_path.parent, index_path) else None
     except (OSError, UnicodeDecodeError):
         text = None  # index.md 读不了 / 不是 UTF-8：预览照出（不列 index 行），由 index_readable 告诉前端；执行时 prune_pages 会中止
     links = _backlinks(root, pages, exclude_batch=False)

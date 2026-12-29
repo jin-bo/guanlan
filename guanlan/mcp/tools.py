@@ -40,6 +40,7 @@ from ..graph import build_graph, graph_to_dict
 from ..health import run_health
 from ..lint import run_lint
 from ..pages import (
+    is_link,
     iter_pages,
     link_resolution_index,
     load_page,
@@ -50,6 +51,7 @@ from ..pages import (
     validate_page_arg,
 )
 from ..query import build_query_prompt
+from ..readscope import readable_paths
 from ..runtime import AgentRunner, run_agent_task
 from ..search import CorpusCache, search_result_dict
 from .oplog import ToolFault, log_error
@@ -244,7 +246,12 @@ def _live_kb(kb_id: str, root: Path) -> Path:
 
     用 `scandir` 真打开一次，不用 `is_dir()`：后者遇权限、挂载错误会抛 `OSError`（3.14 前），
     而目录在、却列不了时又返回真，随后 `rglob` 吞掉错误、得出空库。
+
+    `wiki/` 在运行中被换成链接同样算读不到（启动时由 `require_kb_root` 拦，#337）：宿主自己的检索、读页不经
+    agentao，不受 `read_paths` 限制，会跟着链接读到知识库以外。
     """
+    if is_link(root / "wiki"):
+        raise ToolFault(f"知识库 {kb_id} 当前读不到（wiki/ 是链接，不支持）。", "kb_unavailable")
     try:
         with os.scandir(root / "wiki"):
             pass
@@ -551,7 +558,8 @@ def ask_answer(
 
     复用 CLI query 只读子进程路径（`run_agent_task(build_query_prompt(...),
     permission_mode="read-only")`，query.py 同款）：故 **P4-8 嵌入四坑不适用**（走子进程，与
-    heal/backfill 同理）、**无 session 状态**（单次无状态调用），与 `guanlan query` 字节同源。
+    heal/backfill 同理）、**无 session 状态**（单次无状态调用），与 `guanlan query` 同一提示。
+    与 CLI 不同的是限制了读取范围（`readable_paths`）：调用方可能在别的机器上，不该借提问读到库外文件。
 
     `model` = 工具入参 `or` 启动 `--model` `or None`（可解析到 None，由 Agentao 兜底；MCP 无 HTTP
     body，**不**照搬 Web 的 `body.model` 口径）。`run_agent_task` 把**所有**失败归一为
@@ -568,6 +576,7 @@ def ask_answer(
         working_directory=root,
         permission_mode="read-only",
         model=model or startup_model,
+        read_paths=readable_paths(root),
         runner=runner,
     )
     if not run_result.ok:

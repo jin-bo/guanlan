@@ -23,7 +23,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .pages import _mask_fenced_blocks, _split_md_lines, load_page_text
+from .pages import _mask_fenced_blocks, _split_md_lines, iter_wiki_md, load_page_text
 from .provenance import RAW_DIGEST_KEY, parse_digest_value
 from .rawio import find_source_page, raw_slug
 
@@ -52,8 +52,8 @@ def locate_source_page(kb: Path, rel: str) -> SourceLocation:
     target = f"raw/{rel}"
     owners: list[tuple[Path, str]] = []
     candidates: list[tuple[Path, str]] = []
-    for page in sorted(sources_dir.rglob("*.md")):
-        if page.name.startswith(".") or not page.is_file():
+    for page in iter_wiki_md(sources_dir.parent, "sources"):
+        if page.name.startswith("."):
             continue
         try:
             text = page.read_text(encoding="utf-8")

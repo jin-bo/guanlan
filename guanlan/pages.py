@@ -18,8 +18,10 @@ frontmatter 读取**分两档、不可混用**：
 from __future__ import annotations
 
 import json
+import os
 import posixpath
 import re
+import stat
 import unicodedata
 from collections import defaultdict
 from collections.abc import Iterator, Mapping
@@ -56,6 +58,10 @@ __all__ = [
     "link_stem",
     "fold_stem",
     "link_fold_stem",
+    "is_link",
+    "is_wiki_file",
+    "iter_wiki_md",
+    "linked_page_stems",
     "iter_pages",
     "page_stem_groups",
     "page_stem_index",
@@ -625,11 +631,68 @@ def link_fold_stem(raw: str) -> str:
     return fold_stem(link_stem(raw))
 
 
+def is_link(path: Path) -> bool:
+    """`path` 自身是符号链接或 Windows 目录联接（`is_symlink()` 认不出后者）。不存在、读不了 → False。"""
+    try:
+        st = os.lstat(path)
+    except (OSError, ValueError):
+        return False
+    junction = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
+    return stat.S_ISLNK(st.st_mode) or (junction is not None and getattr(st, "st_reparse_tag", 0) == junction)
+
+
+def is_wiki_file(wiki: Path, path: Path) -> bool:
+    """`path` 是 `wiki/` 里的普通文件，且它和 `wiki/` 之下的各级目录都不是链接。
+
+    `wiki/` 里的链接一律不当页面，指向库内的也不例外：跟着链接读，会把知识库以外的文件当成页面交给检索、
+    IM 和 MCP 的使用者。按文件名直接取页的地方用这个判断，不要只用 `is_file()`；`check` 会报出这些链接。
+    """
+    if is_link(path) or not path.is_file():
+        return False
+    return not any(is_link(wiki / d) for d in path.relative_to(wiki).parents if d.name)
+
+
+def iter_wiki_md(wiki: Path, sub: str = "") -> Iterator[Path]:
+    """按稳定排序遍历 `wiki/<sub>` 下所有 `*.md` 普通文件（含 config 页），跳过链接（见 `is_wiki_file`）。"""
+    linked: dict[Path, bool] = {wiki: False}  # 目录 → 它或它的上级（`wiki/` 以下）是不是链接；每个目录只查一次
+
+    def under_link(d: Path) -> bool:
+        if d not in linked:
+            linked[d] = is_link(d) or under_link(d.parent)
+        return linked[d]
+
+    base = wiki / sub if sub else wiki
+    if under_link(base):
+        return
+    for path in sorted(base.rglob("*.md")):
+        if not under_link(path.parent) and not is_link(path) and path.is_file():
+            yield path
+
+
+def linked_page_stems(wiki: Path) -> frozenset[str]:
+    """`wiki/` 里因链接而不当页面的页名（`fold_stem` 折叠后）：页面自身是链接，或直接位于链接目录里。
+
+    这些页读不到，但并不缺失：heal 若照断链去建页，写入会经链接盖掉它指向的文件。只取文件名，不读内容。
+    """
+    out: set[str] = set()
+    for cur, dirs, files in os.walk(wiki):
+        linked = [d for d in dirs if is_link(Path(cur, d))]
+        dirs[:] = [d for d in dirs if d not in linked]
+        names = [n for n in files if is_link(Path(cur, n))]
+        for d in linked:
+            if d.startswith("."):
+                continue
+            try:
+                names += os.listdir(Path(cur, d))
+            except OSError:  # 悬空链接、无权限
+                continue
+        out.update(fold_stem(n[:-3].lower()) for n in names if n.endswith(".md"))
+    return frozenset(out)
+
+
 def iter_pages(wiki: Path) -> Iterator[Path]:
     """按稳定排序遍历 `wiki/` 下所有**非 config** 的 `*.md` 页面（供 check/health/lint/graph 复用）。"""
-    for path in sorted(wiki.rglob("*.md")):
-        if not path.is_file():
-            continue
+    for path in iter_wiki_md(wiki):
         if path.parent == wiki and path.name in _CONFIG_PAGES:
             continue
         yield path
@@ -643,9 +706,8 @@ def page_stem_groups(wiki: Path) -> dict[str, list[str]]:
     """
     root = wiki.parent
     groups: dict[str, list[str]] = {}
-    for path in sorted(wiki.rglob("*.md")):
-        if path.is_file():
-            groups.setdefault(path.stem.lower(), []).append(path.relative_to(root).as_posix())
+    for path in iter_wiki_md(wiki):
+        groups.setdefault(path.stem.lower(), []).append(path.relative_to(root).as_posix())
     return groups
 
 
@@ -949,7 +1011,8 @@ def index_sync_state(
     if pages is None:
         pages = list(iter_pages(wiki))
     index_path = wiki / "index.md"
-    index_text = index_path.read_text(encoding="utf-8") if index_path.is_file() else ""
+    # index.md 是链接时当作没有：悬空目标会经 health / MCP 报出去，不能取自库外文件。
+    index_text = index_path.read_text(encoding="utf-8") if is_wiki_file(wiki, index_path) else ""
     linked = index_md_links(index_text)  # index 收录的目标集合（相对 wiki/）。
 
     missing = [
@@ -959,6 +1022,6 @@ def index_sync_state(
         target
         for target in sorted(linked)
         # 越界/绝对路径目标视作悬空（不让 is_file 跟随 .. 命中库外文件而漏报）。
-        if not _target_within_wiki(target) or not (wiki / target).is_file()
+        if not _target_within_wiki(target) or not is_wiki_file(wiki, wiki / target)
     ]
     return missing, dangling

@@ -564,6 +564,7 @@ def create_app(
         idle_ttl=IDLE_TTL_SECONDS if reader else None,
         profile=profile,  # P5.5.2：只有对话会话带画像；回填等作业不经这里（决策W8）
         background_agents=background_agents,  # P4.37：None = 关
+        read_uploads=not reader,  # 对话附件要靠 Agent 自己读；reader 是多人共用，不放行
     )
     app.state.conversations = conversations
     app.state.reader = reader
@@ -1267,7 +1268,10 @@ def create_app(
     async def reindex_preview() -> dict:
         def _preview() -> dict:
             wiki = root / "wiki"
-            result, _ = run_reindex(wiki, prune=True)
+            try:
+                result, _ = run_reindex(wiki, prune=True)
+            except GuanlanError as exc:  # index.md 是链接
+                raise HTTPException(status_code=409, detail=str(exc)) from None
             # 体检「索引」一项里有、reindex 却修不了的：不在四个分区目录下的页、沾注释或混有有效链接的悬空行。
             # 单列出来，免得预览报「已同步」而体检仍报不同步（只能手动改 index.md）。
             missing, dangling = index_sync_state(wiki)

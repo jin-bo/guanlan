@@ -30,7 +30,7 @@ from .provenance import (
     parse_digest_value,
     stamp_raw_digest,
 )
-from .rawio import find_source_page, same_name_key, source_identity, source_identity_keys
+from .rawio import find_source_page, linked_source_page, same_name_key, source_identity, source_identity_keys
 from .runtime import AgentRunner
 from .sourcepage import locate_source_page, source_slug
 
@@ -278,6 +278,21 @@ def _reject_source_slug_collision(raw_dir: Path, tpath: Path, sources_dir: Path)
     )
 
 
+def _reject_linked_source_page(kb: Path, tpath: Path, rel: str) -> None:
+    """本篇摘要页（或 `wiki/sources/`）是链接 → 拒绝，不起 Agent。
+
+    链接不当页面，prompt 会说「尚无 source 页」：Agent 照着新建，会经链接盖掉它指向的那张页，事后又定位不到
+    本篇 source 页，必然判失败。另有普通页认定为本篇的照常摄入。
+    """
+    linked = linked_source_page(kb / "wiki" / "sources", tpath.stem)
+    if linked is None or locate_source_page(kb, rel).page is not None:
+        return
+    raise GuanlanError(
+        f"{linked.relative_to(kb).as_posix()} 是链接，不能摄入本篇；请换成普通文件或真实目录后重试。",
+        exit_code=EXIT_USAGE,
+    )
+
+
 def run_ingest(
     target: str,
     *,
@@ -292,11 +307,12 @@ def run_ingest(
         tpath = _resolve_raw_target(kb, target)
         raw_dir = (kb / "raw").resolve()  # 单算一次：guard 与 rel 共用（review §cleanup）。
         _reject_source_slug_collision(raw_dir, tpath, kb / "wiki" / "sources")
+        rel = tpath.relative_to(raw_dir).as_posix()
+        _reject_linked_source_page(kb, tpath, rel)
     except GuanlanError as exc:
         print(exc, file=sys.stderr)
         return exc.exit_code
 
-    rel = tpath.relative_to(raw_dir).as_posix()
     # 开场提示（仅交互式终端，stderr 不污染 stdout 信封/管道）：摄入经 Agentao 跑 LLM，
     # 可能耗时数分钟且全程静默——配合 runtime 的心跳，让用户确认不是卡死（A+ 心跳方案）。
     if sys.stderr.isatty():

@@ -27,9 +27,16 @@ from pathlib import Path, PurePosixPath
 
 from .gate import _trusted_sources
 from .graph import build_graph
-from .pages import iter_pages, load_page, load_page_text
+from .pages import is_wiki_file, iter_pages, iter_wiki_md, load_page, load_page_text
 from .provenance import RAW_DIGEST_KEY, parse_digest_value
-from .rawio import atomic_write_text, find_source_page, read_text_verbatim, same_name_key, source_identity_keys
+from .rawio import (
+    atomic_write_text,
+    find_source_page,
+    linked_source_page,
+    read_text_verbatim,
+    same_name_key,
+    source_identity_keys,
+)
 from .remove import (
     _drop_slugs_from_page,
     _move_into_trash,
@@ -290,8 +297,8 @@ def _scan_source_pages(root: Path) -> list[_PageInfo]:
     out: list[_PageInfo] = []
     if not sources_dir.is_dir():
         return out
-    for page in sorted(sources_dir.rglob("*.md")):
-        if page.name.startswith(".") or not page.is_file():
+    for page in iter_wiki_md(sources_dir.parent, "sources"):
+        if page.name.startswith("."):
             continue
         try:
             text = page.read_text(encoding="utf-8")
@@ -417,6 +424,10 @@ def build_batch_plan(
     on_disk = {same_name_key(r) for r in disk.raws}  # 盘上真有的原文（判共享摘要页的批外认领用）
     for rel, idx in found:
         claims, hint_pages = _claims(disk, rel)
+        # 摘要页是链接时认领不到：照常撤回只移走原文、摘掉别页的来源，留下没有原文的链接页（同单篇撤回，一律拒绝）
+        linked = None if claims else linked_source_page(root / "wiki" / "sources", PurePosixPath(rel).stem)
+        if linked is not None:
+            raise BatchError(f"{linked.relative_to(root).as_posix()} 是链接，不能撤回；请换成普通文件或真实目录后重试。")
         if hint_pages:
             hints.append({"raw": rel, "pages": hint_pages})
         page: str | None = None
@@ -520,7 +531,7 @@ def build_batch_plan(
     index_targets = {PurePosixPath(p).relative_to("wiki").as_posix() for p in moving_pages}
     index_lines: list[str] = []
     index_path = wiki / "index.md"
-    if index_targets and index_path.is_file():
+    if index_targets and is_wiki_file(wiki, index_path):
         _kept, index_lines = _prune_dangling(read_text_verbatim(index_path), index_targets)
 
     backlinks = _batch_backlinks(root, moving_pages)

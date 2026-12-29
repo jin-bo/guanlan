@@ -31,7 +31,7 @@ from typing import Literal
 from .errors import EXIT_OK, GuanlanError
 from .gate import run_guarded_write_result
 from .heal import positive_int
-from .pages import iter_pages, load_page
+from .pages import is_wiki_file, iter_pages, load_page
 from .paths import require_kb_root
 from .provenance import (
     RAW_DIGEST_KEY,
@@ -175,7 +175,7 @@ def _scan_drifted_sources(wiki: Path, kb: Path) -> dict[str, str]:
     if not sources_dir.is_dir():
         return out
     for path in sorted(sources_dir.glob("*.md")):
-        if not path.is_file():
+        if not is_wiki_file(wiki, path):
             continue
         meta, _body = load_page(path)
         if not isinstance(meta, dict):

@@ -8,6 +8,8 @@
   先防御性断「目标在 kb 根内」（不把 kb-containment 委托上游）。它还顺带在可写 turn 内记 per-turn
   写日志 `(路径, 写前字节, 写后哈希)`——`wiki/` 页与 `SCHEMA.md` 都经该 capability 落盘 → 都进同一份
   日志，供「撤销本轮写」乐观回放（§3，决策P4.5-4/13）。
+  只读会话里它还限制**读取范围**（`limit_reads`）：只能读 `wiki/`、`raw/`、两份配置和问答要用的技能，
+  本地单用户 Web 另加 `workspace/uploads/`。
 - **层②** `snapshot_agentao`/`restore_agentao`：仅对 `AGENTAO.md` 一个文件（行为硬约束/宪法）做
   快照 + 自动还原——shell 直写绕过层①时把它写回原字节；**先 lstat 判形态**，被换成 symlink/目录/fifo
   则先清替身（unlink/rmtree）、绝不顺 symlink 写穿，再原子写回普通文件（决策P4.5-3/c，评审 High）。
@@ -31,6 +33,9 @@ from typing import Optional
 
 from agentao.capabilities.filesystem import FileSystem, LocalFileSystem
 
+from ..pages import is_link
+from ..readscope import readable_paths, real_path
+
 
 @dataclass(frozen=True)
 class _Rule:
@@ -42,6 +47,8 @@ class _Rule:
     """
 
     immutable: tuple[Path, ...]
+    # 只读会话的可读范围（目录含其下全部内容），须是解析后的真实路径（见 `make_policy_fs`）；可写会话不看它
+    readable: tuple[Path, ...] = ()
 
 
 def _effective_target(raw: str, base: Path) -> Path:
@@ -104,7 +111,8 @@ class PolicyFileSystem:
     """层①：只能收紧、不能放宽的 `FileSystem` 策略 wrapper（决策P4.5-2）。
 
     对一切经 `agent.filesystem` 的结构化写做包含判定，命中 immutable 集即 `PermissionError`；
-    其余文件操作（读/列/glob/stat…）经 `__getattr__` 原样透传内层。`begin_journal`/`end_journal`
+    读取类操作（读/列/glob/stat…）平时原样透传；`limit_reads(True)`（只读会话）后，按解析后的真实路径只放行
+    `readable`，其余一律 `PermissionError`——提问的人未必该看到服务器上的其他文件。`begin_journal`/`end_journal`
     控制 per-turn 写日志（`wiki/` + `SCHEMA.md` 范围），供撤销本轮写（§3）。
     """
 
@@ -115,6 +123,8 @@ class PolicyFileSystem:
         # 否则 kb 为相对路径 / 经 symlink 进入 / raw/ 父链含 symlink 时，`t == m or m in t.parents`
         # 跨两套路径表示比较会 fail-open，放过对 raw//AGENTAO.md 的写（评审 Medium）。
         self._immutable = tuple(m.resolve(strict=False) for m in rule.immutable)
+        self._readable = rule.readable
+        self._limit_reads = False
         # 撤销本轮写日志：path -> (写前字节|None, 写后哈希)。None = 不在记账窗口（read-only turn）。
         self._journal: Optional[dict[Path, tuple[Optional[bytes], str]]] = None
         # 记账锁（P4.37 §2.5）：后台子 Agent 会从多个线程同时写。`begin_journal` / `end_journal` 与
@@ -171,8 +181,84 @@ class PolicyFileSystem:
                 first_before = prev[0] if prev is not None else before
                 self._journal[t] = (first_before, after)  # type: ignore[index]
 
+    def limit_reads(self, on: bool) -> None:
+        """开关读取限制。随会话姿态切换（`Conversation._apply_mode`）：只读开、可写关。"""
+        self._limit_reads = on
+
+    def _in_read_scope(self, real: Path) -> bool:
+        return any(real == r or r in real.parents for r in self._readable)
+
+    def _check_read(self, path, *, listing: bool = False) -> None:
+        """限制开着且 `path` 的真实位置不在可读范围 → `PermissionError`。
+
+        `listing`：库根自身也放行，供不带目录的搜索 / 列目录起步，列出的条目另行过滤。文件不存在时照样报这个错、
+        不带解析后的路径：不透露范围外有什么。
+        """
+        if not self._limit_reads:
+            return
+        real = real_path(path)
+        if self._in_read_scope(real) or (listing and real == self._kb):
+            return
+        raise PermissionError("只读会话只能读取知识库资料（wiki/、raw/ 等），这个位置不在可读范围内")
+
+    def _visible(self, paths: list[Path]) -> list[Path]:
+        """滤掉范围外的搜索 / 枚举结果。同目录的只解析一次目录，只有链接才逐个解析。"""
+        parents: dict[Path, Path] = {}
+        out = []
+        for p in paths:
+            if is_link(p) or p.name in ("", ".."):  # `is_link` 也认 Windows 目录联接
+                real = real_path(p)
+            else:
+                if p.parent not in parents:
+                    parents[p.parent] = real_path(p.parent)
+                real = parents[p.parent] / p.name
+            if self._in_read_scope(real):
+                out.append(p)
+        return out
+
+    def read_bytes(self, path):
+        self._check_read(path)
+        return self._fs.read_bytes(path)
+
+    def read_partial(self, path, n):
+        self._check_read(path)
+        return self._fs.read_partial(path, n)
+
+    def open_text(self, path):
+        self._check_read(path)
+        return self._fs.open_text(path)
+
+    def stat(self, path):
+        self._check_read(path, listing=True)
+        return self._fs.stat(path)
+
+    def exists(self, path):
+        self._check_read(path, listing=True)
+        return self._fs.exists(path)
+
+    def is_dir(self, path):
+        self._check_read(path, listing=True)
+        return self._fs.is_dir(path)
+
+    def is_file(self, path):
+        self._check_read(path, listing=True)
+        return self._fs.is_file(path)
+
+    def list_dir(self, path):
+        self._check_read(path, listing=True)
+        entries = self._fs.list_dir(path)
+        if not self._limit_reads:
+            return entries
+        visible = {p.name for p in self._visible([Path(path) / e.name for e in entries])}
+        return [e for e in entries if e.name in visible]
+
+    def glob(self, base, pattern, *, recursive):
+        self._check_read(base, listing=True)
+        found = self._fs.glob(base, pattern, recursive=recursive)
+        return self._visible(list(found)) if self._limit_reads else found
+
     def __getattr__(self, name):
-        return getattr(self._fs, name)  # 其余方法/属性透传内层（只读、列目录、glob…）
+        return getattr(self._fs, name)  # 协议以外的属性透传内层
 
 
 def hash_file_bytes(path: Path) -> Optional[bytes]:
@@ -183,13 +269,19 @@ def hash_file_bytes(path: Path) -> Optional[bytes]:
         return None
 
 
-def make_policy_fs(kb: Path) -> PolicyFileSystem:
+def make_policy_fs(kb: Path, *, read_uploads: bool = False) -> PolicyFileSystem:
     """构造绑定到 kb 的层① wrapper：inner = 原生 LocalFileSystem，immutable = raw/ ∪ {AGENTAO.md}。
 
     `SCHEMA.md` **刻意不在** immutable 集（agent 可写、人驱动，决策P4.5-12）。姿态无关、构造期
     装一次（决策P4.5-2）。
     """
-    rule = _Rule(immutable=(kb / "raw", kb / "AGENTAO.md"))
+    # `read_uploads`：只读会话也可读 `workspace/uploads/`（对话附件存在这里）。只有本地单用户 Web 传 True；整个目录
+    # 共享、不按会话区分，故 `--reader` 与 IM 不开。
+    uploads = (real_path(kb / "workspace" / "uploads"),) if read_uploads else ()
+    rule = _Rule(
+        immutable=(kb / "raw", kb / "AGENTAO.md"),
+        readable=(*readable_paths(kb), *uploads),
+    )
     return PolicyFileSystem(LocalFileSystem(), kb, rule)
 
 

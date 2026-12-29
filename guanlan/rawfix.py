@@ -34,6 +34,7 @@ from pathlib import Path
 
 from .errors import EXIT_CHECK_FAILED, EXIT_OK, EXIT_USAGE, GuanlanError
 from .pages import (
+    is_wiki_file,
     iter_pages,
     link_resolution_index,
     load_page_text,
@@ -266,7 +267,7 @@ def plan_rawfix(root: Path, src: Path) -> RawfixPlan:
         return claims[page_rel]
 
     # 页面范围同 quotes：内容页 + overview（活体综述，也写出处）
-    pages = [*iter_pages(wiki), *(p for p in (wiki / "overview.md",) if p.is_file())]
+    pages = [*iter_pages(wiki), *(p for p in (wiki / "overview.md",) if is_wiki_file(wiki, p))]
     for path in sorted(pages):
         rel_page = path.relative_to(root).as_posix()
         if path.is_symlink():
@@ -443,6 +444,8 @@ def plan_rawfix(root: Path, src: Path) -> RawfixPlan:
             plan.page_texts[rel_page] = ("﻿" if bom else "") + "".join(a + b for a, b in zip(lines, eols))
 
     for sp in sorted((wiki / "sources").glob("*.md")):
+        if not is_wiki_file(wiki, sp):
+            continue
         try:
             meta, _ = load_page_text(sp.read_text(encoding="utf-8-sig"))
         except (OSError, UnicodeDecodeError):

@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import os
 import re
 import sys
 from collections import defaultdict
@@ -27,6 +28,8 @@ from .pages import (
     VALID_TYPES,
     Violation,
     WIKILINK_RE,
+    is_wiki_file,
+    is_link,
     iter_pages,
     link_resolution_index,
     link_scan_text,
@@ -174,7 +177,19 @@ def source_resolves(wiki: Path, slug: str) -> bool:
     wiki/sources/"的硬约束。
     """
     safe = "/" not in slug and "\\" not in slug and slug not in (".", "..")
-    return safe and (wiki / "sources" / f"{slug}.md").is_file()
+    return safe and is_wiki_file(wiki, wiki / "sources" / f"{slug}.md")
+
+
+def source_behind_link(wiki: Path, slug: str) -> bool:
+    """`source_resolves` 为假是不是因为链接：摘要页自身或 `wiki/sources/` 是链接。
+
+    这种来源没有失效，换成普通文件就能解析：不能提示摘除，也不能据此删页（`deadsrc`）。目录是链接时目标可能
+    暂时不在（磁盘没挂上），一律算。
+    """
+    if "/" in slug or "\\" in slug or slug in (".", ".."):
+        return False
+    path = wiki / "sources" / f"{slug}.md"
+    return is_link(path) or is_link(path.parent)
 
 
 def _check_sources(page: str, meta: dict | None, wiki: Path) -> list[Violation]:
@@ -191,11 +206,18 @@ def _check_sources(page: str, meta: dict | None, wiki: Path) -> list[Violation]:
 
     slugs = [s for s in sources if isinstance(s, str)]
     dead = [s for s in slugs if not source_resolves(wiki, s)]
-    live = len(set(slugs) - set(dead))
+    linked = {s for s in dead if source_behind_link(wiki, s)}
+    live = len(set(slugs) - (set(dead) - linked))
     # 混有非字符串项的 `sources` 由 frontmatter 校验记账，`deadsrc` 不碰（`_trusted_sources` 为 None）：不能说「可直接摘除」。
     hint = f"{SOURCES_HINT_SEP}{live}{SOURCES_HINT_TAIL}" if live and len(slugs) == len(sources) else ""
     return [
-        Violation(page, "sources.unresolved", f"sources 列出的 {slug!r} 无 wiki/sources/{slug}.md{hint}")
+        Violation(
+            page,
+            "sources.unresolved",
+            f"sources 列出的 {slug!r} 不会被读取：wiki/sources/{slug}.md 或其目录是链接，请换成普通文件或真实目录"
+            if slug in linked
+            else f"sources 列出的 {slug!r} 无 wiki/sources/{slug}.md{hint}",
+        )
         for slug in dead
     ]
 
@@ -247,6 +269,30 @@ def _check_aliases_global(
                     )
                 )
     return violations
+
+
+def _check_links_in_wiki(wiki: Path) -> list[Violation]:
+    """`wiki/` 里的链接：页面遍历会跳过它们（`pages.is_wiki_file`），这里报出来，免得页面无声消失。
+
+    只看目录和 `*.md`。隐藏目录不报：多是编辑器配置（如多个库共用的 `.obsidian`），不放页面，遍历也不进链接目录。
+    隐藏的悬空链接不报：Emacs 编辑时会建 `.#页名.md` 这种锁文件。说明里不写链接目标，它可能是服务器上的绝对路径。
+    """
+    out: list[Violation] = []
+    for cur, dirs, files in os.walk(wiki):
+        linked = [d for d in dirs if is_link(Path(cur, d))]
+        dirs[:] = [d for d in dirs if d not in linked]
+        for name in linked:
+            if name.startswith("."):
+                continue
+            detail = "目录是链接，其中的页面不会被读取；请换成真实目录"
+            out.append(Violation(Path(cur, name).relative_to(wiki.parent).as_posix(), "page.symlink", detail))
+        for name in files:
+            path = Path(cur, name)
+            if path.suffix != ".md" or not is_link(path) or (name.startswith(".") and not path.exists()):
+                continue
+            detail = "页面是符号链接，不会被读取；请删掉链接，换成普通文件"
+            out.append(Violation(path.relative_to(wiki.parent).as_posix(), "page.symlink", detail))
+    return sorted(out, key=lambda v: v.page)
 
 
 def run_check(wiki: Path) -> CheckResult:
@@ -326,10 +372,11 @@ def run_check(wiki: Path) -> CheckResult:
         violations.extend(_check_sources(page, meta, wiki))
 
     violations.extend(_check_aliases_global(alias_owners, page_stems))
+    violations.extend(_check_links_in_wiki(wiki))
 
     # overview.md 是 config 页、不进上面的逐页校验，但 `guanlan conflicts` 扫它的冲突节：格式警告同一口径。
     overview = wiki / "overview.md"
-    if overview.is_file():
+    if is_wiki_file(wiki, overview):
         try:
             text = overview.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):

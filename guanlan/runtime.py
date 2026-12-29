@@ -23,7 +23,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -62,6 +62,7 @@ def run_agent_task(
     max_iterations: int = 200,
     thinking: str | None = None,
     instructions: str | None = None,
+    read_paths: Sequence[Path] | None = None,
     runner: AgentRunner | None = None,
 ) -> AgentRunResult:
     """跑一段 prompt、拿结构化结果。`runner is None` 时用默认子进程 runner。
@@ -72,11 +73,16 @@ def run_agent_task(
     `instructions`：进 run spec 的 `instructions`，agentao 把它当 `project_instructions` 渲染在系统提示
     最前的「Project Instructions」段，并**顶替** `AGENTAO.md` 的读盘——调用方须自己带上项目指令
     （P5.5 画像见 `query.build_profile_instructions`）。未指定时同样不传这个关键字。
+
+    `read_paths`：文件工具的可读范围（agentao ≥0.6.4，只能配 `read-only`）。`None` 不限制、也不传这个
+    关键字；空序列表示什么都不能读。更旧的 agentao 会拒绝运行，不会退回不限制。
     """
     runner = runner or _subprocess_runner
     extra: dict = {"thinking": thinking} if thinking else {}
     if instructions:
         extra["instructions"] = instructions
+    if read_paths is not None:  # 空序列有含义，不能按真假判断
+        extra["read_paths"] = read_paths
     return runner(
         prompt,
         working_directory=working_directory,
@@ -249,7 +255,9 @@ def drop_poisoned_api_keys() -> list[str]:
 _YAML_UNSAFE_RE = re.compile("[\x7f-\x9f\u2028\u2029\ufeff\ufffe\uffff\ud800-\udfff]")
 
 
-def run_spec_text(prompt: str, instructions: str | None = None) -> str:
+def run_spec_text(
+    prompt: str, instructions: str | None = None, read_paths: Sequence[Path] | None = None
+) -> str:
     r"""把 prompt 编成喂给 `agentao run` stdin 的 run spec 文本（JSON，可被 `yaml.safe_load` 原样读回）。
 
     **为什么不用 `--prompt`**：prompt 会带上整库名录（ingest），千页级库达数十万字节；Linux 单个
@@ -262,10 +270,13 @@ def run_spec_text(prompt: str, instructions: str | None = None) -> str:
     编码进 UTF-8 管道，同样转义。spec 不声明 `parameters`，agentao 不做 Jinja 渲染，`{{ }}` 原样保留。
 
     `instructions`（P5.5）：非空时一并写进 spec，转义规则相同；为空不写该字段，spec 逐字不变。
+    `read_paths`：`None` 不写该字段；空序列写成 `[]`（全部禁止）。
     """
-    spec = {"prompt": prompt}
+    spec: dict = {"prompt": prompt}
     if instructions:
         spec["instructions"] = instructions
+    if read_paths is not None:
+        spec["read_paths"] = [str(p) for p in read_paths]
     text = json.dumps(spec, ensure_ascii=False)
     return _YAML_UNSAFE_RE.sub(lambda m: f"\\u{ord(m.group()):04x}", text)
 
@@ -347,6 +358,7 @@ def _subprocess_runner(
     max_iterations: int,
     thinking: str | None = None,
     instructions: str | None = None,
+    read_paths: Sequence[Path] | None = None,
     new_session: bool = False,
 ) -> AgentRunResult:
     # `new_session=True`（P4.30 `guanlan import`）：子进程放进新会话，终端 Ctrl+C 只送到观澜自己——
@@ -420,7 +432,7 @@ def _subprocess_runner(
                 # prompt 经 stdin 的 run spec 传入（见 `run_spec_text`）：`input=` 让子进程 stdin 是
                 # 我们自己的管道、不继承父进程 stdin——父进程被管道/重定向喂 stdin 时也不会串进来。
                 # 编码随上面的 encoding 走 UTF-8，子端 stdin 由 envelope_child_env 的 PYTHONIOENCODING 钉死。
-                input=run_spec_text(prompt, instructions),
+                input=run_spec_text(prompt, instructions, read_paths),
                 # 显式传 env（不再裸继承）：剔除毒空 `*_API_KEY`（见 scrubbed_environ）+ 钉死子端
                 # std 流编码（见 envelope_child_env），其余逐项照传。
                 env=child_env,

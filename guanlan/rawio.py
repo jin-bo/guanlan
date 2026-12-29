@@ -45,7 +45,7 @@ from pathlib import Path, PurePosixPath
 import yaml
 
 from .errors import EXIT_OK, EXIT_USAGE
-from .pages import split_frontmatter
+from .pages import is_link, is_wiki_file, split_frontmatter
 
 # 文件名 stem 的 UTF-8 字节上限：Linux 文件名按字节计 255，还要留出 `-<序号>`、`.<名>.source.json`、
 # 任务清单 `<时间戳>-…json` 的余量。下载命名与一键入库的 sample 共用（`cap_utf8`）。
@@ -145,9 +145,20 @@ def find_source_page(sources_dir: Path, raw_stem: str, raw_rel: str | None = Non
     """
     for stem, legacy in _claim_candidates(raw_stem):
         page = sources_dir / f"{stem}.md"
-        if page.is_file() and (not legacy or _digest_names_raw(page, raw_stem, raw_rel)):
+        if is_wiki_file(sources_dir.parent, page) and (not legacy or _digest_names_raw(page, raw_stem, raw_rel)):
             return page
     return None
+
+
+def linked_source_page(sources_dir: Path, raw_stem: str) -> Path | None:
+    """`find_source_page` 因链接而认不到的摘要页：`wiki/sources/` 自身或某个候选页是链接 → 返回它，否则 None。
+
+    撤回用：只移走原文会留下没有原文的链接页，须先让人换成普通文件。旧算法形要读内容才能确证，不算。
+    """
+    if is_link(sources_dir):
+        return sources_dir
+    pages = (sources_dir / f"{stem}.md" for stem, legacy in _claim_candidates(raw_stem) if not legacy)
+    return next((p for p in pages if is_link(p)), None)
 
 
 def raw_ingest_status(root: Path) -> list[tuple[Path, bool]]:
@@ -251,11 +262,12 @@ def source_identity(sources_dir: Path, raw_stem: str, raw_rel: str | None = None
     legacy = [stem for stem, is_legacy in _claim_candidates(raw_stem) if is_legacy]
     if not legacy:  # 文件名里没有可分解字符：没有旧算法形，身份就是新名，不必 stat（撞名检查对全部 raw 逐篇调）
         return slug
-    if any((sources_dir / f"{f}.md").is_file() for f in _slug_forms(slug)):
+    wiki = sources_dir.parent
+    if any(is_wiki_file(wiki, sources_dir / f"{f}.md") for f in _slug_forms(slug)):
         return slug
     for stem in legacy:
         page = sources_dir / f"{stem}.md"
-        if page.is_file() and _digest_names_raw(page, raw_stem, raw_rel):
+        if is_wiki_file(wiki, page) and _digest_names_raw(page, raw_stem, raw_rel):
             return stem
     return slug
 

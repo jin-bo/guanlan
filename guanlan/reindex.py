@@ -23,6 +23,7 @@ from .errors import EXIT_OK, GuanlanError
 from .pages import (
     index_md_links,
     index_sync_state,
+    is_link,
     iter_pages,
     load_page,
     page_title,
@@ -319,8 +320,11 @@ def run_reindex(
     """算并构造 index.md 回填后的新文本。**纯函数、不写盘**（写由 entrypoint 决定）。
 
     返回 `(result, new_text)`：无任何改动时 `new_text=None`（即"是否改动"的唯一信号）。
+    `index.md` 是链接 → `GuanlanError`：重写会把链接指向的内容抄进库里。
     """
     wiki = Path(wiki)
+    if is_link(wiki / "index.md"):
+        raise GuanlanError("wiki/index.md 是链接，不读取也不改写；请换成普通文件后重试")
     root = wiki.parent
     pages = list(iter_pages(wiki))  # 只 walk 一次，detection 复用此快照（免二次遍历）。
     missing, dangling = index_sync_state(wiki, pages)
@@ -419,7 +423,11 @@ def reindex_entrypoint(
         return exc.exit_code
 
     wiki = root / "wiki"
-    result, new_text = run_reindex(wiki, prune=prune, sort=sort)
+    try:
+        result, new_text = run_reindex(wiki, prune=prune, sort=sort)
+    except GuanlanError as exc:
+        print(exc, file=sys.stderr)
+        return exc.exit_code
     if not dry_run and new_text is not None:
         atomic_write_text(wiki / "index.md", new_text)
     print(format_result(result, dry_run=dry_run, json_output=json_output, sort=sort))

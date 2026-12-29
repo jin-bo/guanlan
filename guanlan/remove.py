@@ -34,13 +34,14 @@ import yaml
 from .errors import EXIT_OK, EXIT_USAGE, GuanlanError
 from .gate import _trusted_sources  # 读衍生页可信 sources 的单一归口（坏/缺 → None）
 from .graph import build_graph  # 入链清单的单一归口（同 check/lint/heal 的解析表）
-from .pages import iter_pages, load_page, split_frontmatter
+from .pages import is_link, is_wiki_file, iter_pages, load_page, split_frontmatter
 from .paths import require_kb_root
 from .rawio import (  # slug 归一 + 逐字读写（避免半写、不静默改行尾）同口径
     atomic_write_text,
     detect_eol,
     dump_frontmatter,
     find_source_page,
+    linked_source_page,
     normalize_basename,
     raw_slug,
     read_text_verbatim,
@@ -338,7 +339,7 @@ def _index_target(slug: str) -> set[str]:
 def _plan_index_lines(wiki: Path, slug: str) -> list[str]:
     """算 index.md 里待删的摘要页登记行（复用 `_prune_dangling`，只读、不写盘）。"""
     index_path = wiki / "index.md"
-    if not index_path.is_file():
+    if not is_wiki_file(wiki, index_path):
         return []
     _kept, removed = _prune_dangling(read_text_verbatim(index_path), _index_target(slug))
     return removed
@@ -387,9 +388,19 @@ def _backlink_pages(root: Path, slug: str) -> list[str]:
 
 
 def run_remove_result(root: Path, slug: str) -> RemovePlan:
-    """算一次撤回的 plan。**纯函数、只读、不写盘**（仿 `reindex.run_reindex` / `heal.run_heal_result`）。"""
+    """算一次撤回的 plan。**纯函数、只读、不写盘**（仿 `reindex.run_reindex` / `heal.run_heal_result`）。
+
+    认不准要撤哪一份，或摘要页、`wiki/sources/` 是链接 → `ValueError`。"""
     root = Path(root)
     raw_rel, page_slug = _resolve_target(root, slug)
+    # 摘要页经链接指到别处：照常移动会把知识库以外的文件移进 .trash/。
+    page = root / "wiki" / "sources" / f"{page_slug}.md"
+    linked = [page.parent, page]
+    if raw_rel is not None and not page.exists():  # 按点折横杠 / 原文件名逐字命名的页也可能是链接
+        linked.append(linked_source_page(page.parent, PurePosixPath(raw_rel).stem) or page)
+    for p in linked:
+        if is_link(p):
+            raise ValueError(f"{p.relative_to(root).as_posix()} 是链接，不能撤回；请换成普通文件或真实目录后重试。")
     relocate = _locate(root, raw_rel, page_slug)
     if not relocate:  # 源自身落盘物全缺 → 无可撤
         return RemovePlan(ok=False, slug=slug, relocate=[], drop_slug=[], orphans=[], index_lines=[], requested=slug)
@@ -457,8 +468,10 @@ def _prune_index_line(index_path: Path, slug: str) -> list[str]:
 
 
 def _prune_index_targets(index_path: Path, targets: set[str]) -> list[str]:
-    """从当前 index.md 删指向 `targets`（相对 wiki/ 的 posix）的登记行（幂等）。返回被删行原文。"""
-    if not index_path.is_file():
+    """从当前 index.md 删指向 `targets`（相对 wiki/ 的 posix）的登记行（幂等）。返回被删行原文。
+
+    index.md 是链接 → 不动：重写会把链接指向的内容抄进库里。"""
+    if not is_wiki_file(index_path.parent, index_path):
         return []
     text = read_text_verbatim(index_path)  # 逐字读：与逐字写成对，CRLF 不被静默改成 LF
     _lines, eol, trailing = _split_lines(text)  # 只为拿 EOL/尾换行，重组时按原样保真

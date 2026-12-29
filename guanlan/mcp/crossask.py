@@ -120,6 +120,7 @@ def _merge(
                 skills=(),
                 model=model,
                 max_iterations=MERGE_MAX_ITERATIONS,
+                read_paths=(),  # 只汇总已有的答案，什么文件都不必读
                 runner=runner,
             )
         except Exception as exc:  # noqa: BLE001 —— 汇总是最后一步，任何失败都退回分段答案

@@ -11,7 +11,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from .errors import EXIT_AGENT_ERROR, EXIT_CHECK_FAILED, EXIT_RAW_MUTATED
-from .pages import load_page_text
+from .pages import iter_wiki_md, load_page_text
 from .provenance import RAW_DIGEST_KEY, parse_digest_value
 from .rawio import same_name_key
 
@@ -82,7 +82,7 @@ def _source_pages(root: Path, items: list[dict]) -> dict[tuple[str, str], str]:
         return {}
     shas = {sha for _, sha in wanted}
     found: dict[tuple[str, str], list[str]] = {}
-    for page in sorted(sources.rglob("*.md")):
+    for page in iter_wiki_md(sources.parent, "sources"):
         if page.name.startswith("."):
             continue
         try:
